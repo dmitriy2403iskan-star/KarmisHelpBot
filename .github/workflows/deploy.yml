@@ -14,7 +14,3 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          secrets: |
-            BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-            ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
-            WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
