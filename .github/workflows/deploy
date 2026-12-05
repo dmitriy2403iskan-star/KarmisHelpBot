@@ -15,10 +15,6 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           secrets: |
-            8919991066:AAHBSB_G2tRPRjYllqP0U9-yH6r7APXxBMM
-            8587108876
-              k22fsfg23rgwafrgqrff9jg
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
-          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+            BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+            ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+            WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
