@@ -72,7 +72,11 @@ async function handle(update, env) {
     const test = m.chat.type === 'private' &&
       /^\/test(@\w+)?\s+([\s\S]+)/i.exec(m.text || '');
     if (test) return onUser({...m, text:test[2]}, env);
-    return onAdmin(m, env);
+
+    // Повідомлення адміністратора теж можна тестувати як звичайне звернення.
+    // Якщо це Reply на повідомлення користувача — це відповідь користувача/команди.
+    if (m.reply_to_message) return onAdmin(m, env);
+    return onUser(m, env);
   }
 
   // Бот працює з користувачами тільки в особистих повідомленнях.
