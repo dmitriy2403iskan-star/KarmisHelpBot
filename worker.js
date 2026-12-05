@@ -81,12 +81,10 @@ async function handle(update, env) {
   if (!m || !m.chat) return;
 
   if (String(m.chat.id) === ADMIN_CHAT_ID) {
-    const test = m.chat.type === 'private' &&
-      /^\/test(@\w+)?\s+([\s\S]+)/i.exec(m.text || '');
-    if (test) return onUser({...m, text:test[2]}, env);
-
+    // Адмін може користуватися ботом як звичайний користувач для тестування.
+    // Якщо це Reply на звернення — обробляємо як відповідь користувачу.
     if (m.reply_to_message) return onAdmin(m, env);
-    return;
+    return onUser(m, env);
   }
 
   if (m.chat.type !== 'private') return;
