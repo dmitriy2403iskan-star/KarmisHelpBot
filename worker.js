@@ -39,6 +39,7 @@ const CONFIG = {
 };
 
 const JOIN_URL = 'https://tally.so/r/WJ5pXL';
+const ADMIN_CHAT_ID = '8587108876';
 const TTL = 60 * 60 * 24 * 30;
 
 const api = (env, method, body) =>
@@ -67,7 +68,7 @@ async function handle(update, env) {
   const m = update.message;
   if (!m || !m.chat) return;
 
-  if (String(m.chat.id) === String(env.ADMIN_CHAT_ID)) {
+  if (String(m.chat.id) === ADMIN_CHAT_ID) {
     const test = m.chat.type === 'private' &&
       /^\/test(@\w+)?\s+([\s\S]+)/i.exec(m.text || '');
     if (test) return onUser({...m, text:test[2]}, env);
@@ -104,7 +105,7 @@ async function onUser(m, env) {
 
   const name = [m.from.first_name,m.from.last_name].filter(Boolean).join(' ') || 'Без імені';
   const who = `🎮 Користувач: ${name}${m.from.username ? ' @'+m.from.username : ''} · ID ${uid}`;
-  const admin = env.ADMIN_CHAT_ID;
+  const admin = ADMIN_CHAT_ID;
 
   const remember = res => res?.ok
     ? env.SUPPORT_KV.put('m:'+res.result.message_id,String(uid),{expirationTtl:TTL})
