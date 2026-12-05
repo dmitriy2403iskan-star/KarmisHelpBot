@@ -81,8 +81,6 @@ async function handle(update, env) {
   if (!m || !m.chat) return;
 
   if (String(m.chat.id) === ADMIN_CHAT_ID) {
-    // Адмін може користуватися ботом як звичайний користувач для тестування.
-    // Якщо це Reply на звернення — обробляємо як відповідь користувачу.
     if (m.reply_to_message) return onAdmin(m, env);
     return onUser(m, env);
   }
@@ -123,7 +121,6 @@ async function onUser(m, env) {
 
   const text = (m.text || '').trim();
 
-  // Кнопки Reply Keyboard
   const keyboardModes = {
     '💡 Запропонувати ідею': 'idea',
     '👥 Зв’язатися з командою': 'contact',
@@ -144,11 +141,9 @@ async function onUser(m, env) {
 
   const mode = await env.SUPPORT_KV.get('mode:'+uid);
 
-  // Нічого не вибрано — повідомлення не передаємо.
   if (!mode)
     return say(env, m.chat.id, CONFIG.choose, menu());
 
-  // Після натискання кнопки наступне повідомлення стає зверненням.
   const name = [m.from.first_name,m.from.last_name].filter(Boolean).join(' ') || 'Без імені';
   const labels = {idea:'💡 ІДЕЯ', contact:'👥 ЗВ’ЯЗОК З КОМАНДОЮ'};
   const type = labels[mode] || '👥 ЗВ’ЯЗОК З КОМАНДОЮ';
@@ -182,7 +177,6 @@ async function onUser(m, env) {
     '✅ Повідомлення отримано! Команда No Longer Watching його побачить.\n\n' +
     'Якщо потрібна відповідь, ми напишемо сюди.', keyboard());
 
-  // Один вибір = одне звернення. Для нового звернення треба знову натиснути кнопку.
   await env.SUPPORT_KV.delete('mode:'+uid);
 }
 
@@ -202,25 +196,36 @@ async function onAdmin(m, env) {
   const uid = data?.uid;
 
   if (!uid)
-    return say(env,m.chat.id,'Не знаю, кому це повідомлення. Відповідай через Reply саме на звернення користувача.');
+    return say(env,m.chat.id,'Не знаю, кому це повідомлення. Відповідай через Reply саме на звернення користувача.',{reply_to_message_id:m.message_id});
 
-  if (/^\/ban(@\w+)?(\s|$)/i.test(text)) {
-    await env.SUPPORT_KV.put('ban:'+uid,'1');
-    return say(env,m.chat.id,'🚫 Користувача заблоковано.',{reply_to_message_id:m.message_id});
-  }
-
-  if (/^\/unban(@\w+)?(\s|$)/i.test(text)) {
+  if (/^\/(ban|unban)(@\w+)?(\s|$)/i.test(text)) {
+    if (/^\/ban/i.test(text)) {
+      await env.SUPPORT_KV.put('ban:'+uid,'1');
+      return say(env,m.chat.id,'🚫 Користувача заблоковано.',{reply_to_message_id:m.message_id});
+    }
     await env.SUPPORT_KV.delete('ban:'+uid);
     return say(env,m.chat.id,'✅ Користувача розблоковано.',{reply_to_message_id:m.message_id});
   }
 
+  // Текстову відповідь надсилаємо напряму в особисті повідомлення бота.
+  // Це надійніше за copyMessage і зберігає нормальний текст відповіді.
+  if (m.text) {
+    const res = await say(env, uid, text);
+    if (res?.ok) {
+      return say(env,m.chat.id,'✅ Відповідь надіслано користувачу.',{reply_to_message_id:m.message_id});
+    }
+    return say(env,m.chat.id,'❌ Не вдалося надіслати відповідь. Можливо, користувач заблокував бота.',{reply_to_message_id:m.message_id});
+  }
+
+  // Для фото/відео/документів та іншого медіа залишаємо copyMessage.
   const res = await api(env,'copyMessage',{
     chat_id:uid,
     from_chat_id:m.chat.id,
     message_id:m.message_id
   });
 
-  if (res?.ok) return;
+  if (res?.ok)
+    return say(env,m.chat.id,'✅ Відповідь надіслано користувачу.',{reply_to_message_id:m.message_id});
 
   return say(env,m.chat.id,'❌ Не вдалося надіслати відповідь. Можливо, користувач заблокував бота.',{reply_to_message_id:m.message_id});
 }
