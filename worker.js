@@ -73,14 +73,99 @@ async function saveModelConfig(env, patch) {
   return next;
 }
 
-async function modelScope(env, m) {
-  const raw = await env.SUPPORT_KV.get('model:scope');
-  if (!raw) return false;
+const MODEL_BINDING_KEY = 'model:binding:v2';
+
+async function getModelBinding(env) {
+  const raw = await env.SUPPORT_KV.get(MODEL_BINDING_KEY);
+  if (!raw) return null;
   try {
-    const s=JSON.parse(raw);
-    return String(s.chat_id)===String(m.chat.id) &&
-      (!s.topic_id || String(s.topic_id)===String(m.message_thread_id||''));
-  } catch { return false; }
+    const binding = JSON.parse(raw);
+    if (!binding || !binding.chat_id) return null;
+    return binding;
+  } catch {
+    return null;
+  }
+}
+
+function sameModelBinding(binding, m) {
+  if (!binding || !m?.chat) return false;
+
+  const sameGroup =
+    String(binding.chat_id) === String(m.chat.id);
+
+  const sameTopic =
+    !binding.topic_id ||
+    String(binding.topic_id) ===
+      String(m.message_thread_id || '');
+
+  return sameGroup && sameTopic;
+}
+
+// Completely new binding gate.
+// Returns:
+//   'handled' -> the binding module already answered/handled the update.
+//   'ignore'  -> this group/topic must receive absolutely nothing.
+//   'pass'    -> the rest of the bot may process the update.
+async function handleModelBinding(m, env) {
+  if (!m?.chat || !['group', 'supergroup'].includes(m.chat.type)) {
+    return 'pass';
+  }
+
+  const text = String(m.text || '').trim();
+  const isSetupCommand =
+    /^\/modelsetup(?:@\w+)?$/i.test(text);
+
+  const binding = await getModelBinding(env);
+
+  // No binding exists yet:
+  // only the owner can create the first and permanent binding.
+  if (!binding) {
+    if (isOwner(m) && isSetupCommand) {
+      const newBinding = {
+        chat_id: m.chat.id,
+        topic_id: m.message_thread_id || null,
+        created_at: Date.now()
+      };
+
+      await env.SUPPORT_KV.put(
+        MODEL_BINDING_KEY,
+        JSON.stringify(newBinding)
+      );
+
+      await say(
+        env,
+        m.chat.id,
+        '✅ Эта группа/ветка назначена единственной зоной 3D-моделей и зафиксирована.'
+      );
+
+      return 'handled';
+    }
+
+    // Before the first setup: groups are completely silent.
+    return 'ignore';
+  }
+
+  // A binding already exists. It can never be replaced by another group.
+  if (!sameModelBinding(binding, m)) {
+    return 'ignore';
+  }
+
+  // Repeating /modelsetup in the already-bound zone does not change it.
+  if (isSetupCommand) {
+    await say(
+      env,
+      m.chat.id,
+      '🔒 Эта группа/ветка уже является основной зоной 3D-моделей.'
+    );
+    return 'handled';
+  }
+
+  // Bot add/re-add events are always silent, even in the bound group.
+  if (m.new_chat_members) {
+    return 'handled';
+  }
+
+  return 'pass';
 }
 
 async function sendOwnerModelReport(env, data) {
@@ -195,26 +280,12 @@ async function renderAndJudgeModel(env,m) {
 }
 
 async function onBotAddedToGroup(m,env){
-  const chat=m.chat;
-  if(!chat || !['group','supergroup'].includes(chat.type)) return;
-  const newMembers=m.new_chat_members||[];
-  const botAdded=newMembers.some(x=>x.is_bot && x.id);
-  if(!botAdded)return;
-  await say(env,chat.id,
-    '👋 Привет! Я Karmis — бот поддержки No Longer Watching.\\n\\n'+
-    'Я могу работать с 3D-моделями в этой группе, но сначала владелец должен привязать группу.\\n\\n'+
-    '⚙️ Настройка для владельца:\\n'+
-    '1. В нужной группе/ветке отправьте /modelsetup\\n'+
-    '2. /modelrubric текст — задать критерии качества\\n'+
-    '3. /modelpriority текст — задать правила приоритета\\n'+
-    '4. /modelstatus — проверить настройки\\n'+
-    '5. /help — показать все команды\\n\\n'+
-    '🔒 В других группах я не обрабатываю 3D-модели и не запускаю эту систему.'
-  );
+  // Intentionally silent. Karmis never sends a welcome when added/re-added.
+  return;
 }
 
 async function onHelp(m,env){
-  const scope=await modelScope(env,m);
+  const scope=sameModelBinding(await getModelBinding(env), m);
   const owner=isOwner(m);
   return say(env,m.chat.id,
     '🛠 Karmis — помощь и настройки\\n\\n'+
@@ -236,35 +307,10 @@ async function handle(update,env) {
   const m=update.message;
   if(!m||!m.chat)return;
 
-  // Group/supergroup mode: completely silent outside the one locked scope.
-  // The first /modelsetup from the owner creates the only allowed group/topic.
-  if(m.chat.type==='group'||m.chat.type==='supergroup'){
-    const raw=await env.SUPPORT_KV.get('model:scope');
-
-    // Before the scope exists, ONLY the owner's first /modelsetup is allowed
-    // to create it. Every other message/event is ignored silently.
-    if(!raw){
-      if(isOwner(m) && m.text?.startsWith('/modelsetup')){
-        await env.SUPPORT_KV.put('model:scope',JSON.stringify({
-          chat_id:m.chat.id,
-          topic_id:m.message_thread_id||null
-        }));
-        return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки и теперь зафиксирована навсегда.');
-      }
-      return;
-    }
-
-    let scope;
-    try{scope=JSON.parse(raw);}catch{return;}
-    const sameGroup=String(scope.chat_id)===String(m.chat.id);
-    const sameTopic=!scope.topic_id || String(scope.topic_id)===String(m.message_thread_id||'');
-    if(!sameGroup||!sameTopic){
-      return;
-    }
-  }
-
-  // Adding the bot to a group is always silent.
-  if(m.new_chat_members){
+  // New binding module: only the first owner's /modelsetup
+  // creates the permanent working group/topic.
+  const bindingResult = await handleModelBinding(m, env);
+  if (bindingResult === 'ignore' || bindingResult === 'handled') {
     return;
   }
 
@@ -275,7 +321,7 @@ async function handle(update,env) {
 
   // 3D processing is isolated from the normal support flow.
   // It is impossible to trigger it outside the explicitly bound group/topic.
-  if(m.document && await modelScope(env,m)){
+  if(m.document && sameModelBinding(await getModelBinding(env), m)){
     try {
       await say(env,m.chat.id,'⏳ Модель получена. Делаю превью и проверяю её...');
       await renderAndJudgeModel(env,m);
@@ -286,23 +332,6 @@ async function handle(update,env) {
     return;
   }
 
-  // Owner-only 3D configuration commands are accepted in the target group.
-  // They are checked before the normal support routing.
-  if(isOwner(m) && m.text?.startsWith('/modelsetup')){
-    const existing=await env.SUPPORT_KV.get('model:scope');
-    if(existing){
-      let s=null; try{s=JSON.parse(existing);}catch{}
-      return say(env,m.chat.id,
-        '🔒 Зона 3D-проверки уже зафиксирована.\\n\\n'+
-        `Группа: ${s?.chat_id||'—'}\\n`+
-        `Ветка: ${s?.topic_id||'основная'}\\n\\n`+
-        'Другие группы и ветки для 3D-проверки не работают.');
-    }
-    await env.SUPPORT_KV.put('model:scope',JSON.stringify({
-      chat_id:m.chat.id,topic_id:m.message_thread_id||null
-    }));
-    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки и теперь зафиксирована навсегда.');
-  }
   if(isOwner(m) && m.text?.startsWith('/modelrubric')){
     return onAdmin(m,env);
   }
@@ -374,19 +403,6 @@ async function onUser(m,env){
 
 async function onAdmin(m,env){
   const text=(m.text||'').trim();
-  if(isOwner(m)&&m.text?.startsWith('/modelsetup')){
-    const existing=await env.SUPPORT_KV.get('model:scope');
-    if(existing){
-      let s=null; try{s=JSON.parse(existing);}catch{}
-      return say(env,m.chat.id,
-        '🔒 Зона 3D-проверки уже зафиксирована.\\n\\n'+
-        `Группа: ${s?.chat_id||'—'}\\n`+
-        `Ветка: ${s?.topic_id||'основная'}\\n\\n`+
-        'Другие группы и ветки для 3D-проверки не работают.');
-    }
-    await env.SUPPORT_KV.put('model:scope',JSON.stringify({chat_id:m.chat.id,topic_id:m.message_thread_id||null}));
-    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки и теперь зафиксирована навсегда.');
-  }
   if(isOwner(m)&&m.text?.startsWith('/modelrubric')){
     const value=m.text.replace(/^\\/modelrubric\\s*/i,'').trim();
     if(!value)return say(env,m.chat.id,'Использование: /modelrubric критерии качества');
@@ -400,8 +416,8 @@ async function onAdmin(m,env){
     return say(env,m.chat.id,'✅ Правила приоритета сохранены.');
   }
   if(isOwner(m)&&m.text==='/modelstatus'){
-    const c=await modelConfig(env);const raw=await env.SUPPORT_KV.get('model:scope');
-    return say(env,m.chat.id,'⚙️ 3D status\n\nScope: '+(raw||'не задан')+'\nUnity: '+(env.UNITY_TARGET_VERSION||'2022.3')+'\nRender: '+(env.RENDER_SERVICE_URL?'ON':'OFF')+'\nCloudflare AI: '+(env.CLOUDFLARE_AI_URL?'ON':'OFF')+'\n\nRubric: '+c.rubric+'\nPriority: '+c.priority);
+    const c=await modelConfig(env);const binding=await getModelBinding(env);
+    return say(env,m.chat.id,'⚙️ 3D status\n\nScope: '+(binding?JSON.stringify(binding):'не задан')+'\nUnity: '+(env.UNITY_TARGET_VERSION||'2022.3')+'\nRender: '+(env.RENDER_SERVICE_URL?'ON':'OFF')+'\nCloudflare AI: '+(env.CLOUDFLARE_AI_URL?'ON':'OFF')+'\n\nRubric: '+c.rubric+'\nPriority: '+c.priority);
   }
   const r=m.reply_to_message;
   if(!r){
