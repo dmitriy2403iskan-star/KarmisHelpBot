@@ -194,10 +194,57 @@ async function renderAndJudgeModel(env,m) {
   return report;
 }
 
+async function onBotAddedToGroup(m,env){
+  const chat=m.chat;
+  if(!chat || !['group','supergroup'].includes(chat.type)) return;
+  const newMembers=m.new_chat_members||[];
+  const botAdded=newMembers.some(x=>x.is_bot && x.id);
+  if(!botAdded)return;
+  await say(env,chat.id,
+    '👋 Привет! Я Karmis — бот поддержки No Longer Watching.\\n\\n'+
+    'Я могу работать с 3D-моделями в этой группе, но сначала владелец должен привязать группу.\\n\\n'+
+    '⚙️ Настройка для владельца:\\n'+
+    '1. В нужной группе/ветке отправьте /modelsetup\\n'+
+    '2. /modelrubric текст — задать критерии качества\\n'+
+    '3. /modelpriority текст — задать правила приоритета\\n'+
+    '4. /modelstatus — проверить настройки\\n'+
+    '5. /help — показать все команды\\n\\n'+
+    '🔒 В других группах я не обрабатываю 3D-модели и не запускаю эту систему.'
+  );
+}
+
+async function onHelp(m,env){
+  const scope=await modelScope(env,m);
+  const owner=isOwner(m);
+  return say(env,m.chat.id,
+    '🛠 Karmis — помощь и настройки\\n\\n'+
+    '3D-модели:\\n'+
+    '• /modelsetup — привязать ЭТУ группу/ветку для 3D-проверки (только владелец)\\n'+
+    '• /modelrubric <текст> — критерии качества (только владелец)\\n'+
+    '• /modelpriority <текст> — правила приоритета (только владелец)\\n'+
+    '• /modelstatus — статус рендера, Cloudflare и текущей привязки\\n\\n'+
+    '📦 После привязки можно отправлять поддерживаемые 3D-файлы: .blend, .glb, .gltf, .fbx, .obj, .stl, .ply, .dae, .zip.\\n\\n'+
+    '🎮 Целевая версия: Unity '+(env.UNITY_TARGET_VERSION||'2022.3')+'\\n'+
+    '🔒 Обработка моделей включается только в привязанной группе/ветке.\\n'+
+    '📌 Сейчас эта группа: '+(scope?'ПРИВЯЗАНА':'не привязана')+
+    (owner?'\\n👑 Вы владелец бота.':'')
+  );
+}
+
 async function handle(update,env) {
   if(update.callback_query)return onCallback(update.callback_query,env);
   const m=update.message;
   if(!m||!m.chat)return;
+
+  if(m.new_chat_members){
+    await onBotAddedToGroup(m,env);
+    return;
+  }
+
+  if(m.text && /^\/help(@\w+)?$/i.test(m.text)){
+    await onHelp(m,env);
+    return;
+  }
 
   // 3D processing is isolated from the normal support flow.
   // It is impossible to trigger it outside the explicitly bound group/topic.
