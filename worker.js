@@ -279,31 +279,16 @@ async function renderAndJudgeModel(env,m) {
   return report;
 }
 
-async function onBotAddedToGroup(m,env){
-  // Intentionally silent. Karmis never sends a welcome when added/re-added.
-  return;
-}
-
-async function onHelp(m,env){
-  const scope=sameModelBinding(await getModelBinding(env), m);
-  const owner=isOwner(m);
-  return say(env,m.chat.id,
-    '🛠 Karmis — помощь и настройки\\n\\n'+
-    '3D-модели:\\n'+
-    '• /modelsetup — привязать ЭТУ группу/ветку для 3D-проверки (только владелец)\\n'+
-    '• /modelrubric <текст> — критерии качества (только владелец)\\n'+
-    '• /modelpriority <текст> — правила приоритета (только владелец)\\n'+
-    '• /modelstatus — статус рендера, Cloudflare и текущей привязки\\n\\n'+
-    '📦 После привязки можно отправлять поддерживаемые 3D-файлы: .blend, .glb, .gltf, .fbx, .obj, .stl, .ply, .dae, .zip.\\n\\n'+
-    '🎮 Целевая версия: Unity '+(env.UNITY_TARGET_VERSION||'2022.3')+'\\n'+
-    '🔒 Обработка моделей включается только в привязанной группе/ветке.\\n'+
-    '📌 Сейчас эта группа: '+(scope?'ПРИВЯЗАНА':'не привязана')+
-    (owner?'\\n👑 Вы владелец бота.':'')
-  );
-}
-
 async function handle(update,env) {
-  if(update.callback_query)return onCallback(update.callback_query,env);
+  if(update.callback_query){
+    const q=update.callback_query;
+    const chat=q.message?.chat;
+    if(chat && ['group','supergroup'].includes(chat.type)){
+      if(!sameModelBinding(await getModelBinding(env), q.message)) return;
+    }
+    return onCallback(q,env);
+  }
+
   const m=update.message;
   if(!m||!m.chat)return;
 
