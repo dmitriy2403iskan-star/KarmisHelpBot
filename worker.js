@@ -237,13 +237,23 @@ async function handle(update,env) {
   if(!m||!m.chat)return;
 
   // Group/supergroup mode: completely silent outside the one locked scope.
-  // The first /modelsetup locks the only allowed group/topic.
+  // The first /modelsetup from the owner creates the only allowed group/topic.
   if(m.chat.type==='group'||m.chat.type==='supergroup'){
     const raw=await env.SUPPORT_KV.get('model:scope');
+
+    // Before the scope exists, ONLY the owner's first /modelsetup is allowed
+    // to create it. Every other message/event is ignored silently.
     if(!raw){
-      // Not configured yet: do not speak in any group.
+      if(isOwner(m) && m.text?.startsWith('/modelsetup')){
+        await env.SUPPORT_KV.put('model:scope',JSON.stringify({
+          chat_id:m.chat.id,
+          topic_id:m.message_thread_id||null
+        }));
+        return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки и теперь зафиксирована навсегда.');
+      }
       return;
     }
+
     let scope;
     try{scope=JSON.parse(raw);}catch{return;}
     const sameGroup=String(scope.chat_id)===String(m.chat.id);
@@ -253,9 +263,8 @@ async function handle(update,env) {
     }
   }
 
+  // Adding the bot to a group is always silent.
   if(m.new_chat_members){
-    // Only the already locked target group/topic may receive bot messages.
-    if(await modelScope(env,m)) await onBotAddedToGroup(m,env);
     return;
   }
 
