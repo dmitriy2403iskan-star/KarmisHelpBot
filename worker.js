@@ -212,13 +212,25 @@ async function handle(update,env) {
     return;
   }
 
+  // Owner-only 3D configuration commands are accepted in the target group.
+  // They are checked before the normal support routing.
+  if(isOwner(m) && m.text?.startsWith('/modelsetup')){
+    await env.SUPPORT_KV.put('model:scope',JSON.stringify({
+      chat_id:m.chat.id,topic_id:m.message_thread_id||null
+    }));
+    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки.');
+  }
+  if(isOwner(m) && m.text?.startsWith('/modelrubric')){
+    return onAdmin(m,env);
+  }
+  if(isOwner(m) && m.text?.startsWith('/modelpriority')){
+    return onAdmin(m,env);
+  }
+  if(isOwner(m) && m.text==='/modelstatus'){
+    return onAdmin(m,env);
+  }
+
   if(String(m.chat.id)===ADMIN_CHAT_ID){
-    if(m.text==='/modelsetup' && isOwner(m)){
-      await env.SUPPORT_KV.put('model:scope',JSON.stringify({
-        chat_id:m.chat.id,topic_id:m.message_thread_id||null
-      }));
-      return say(env,m.chat.id,'⚙️ Нельзя привязать текущий чат: ADMIN_CHAT_ID — это личный чат владельца. Используй /modelsetup внутри нужной группы.');
-    }
     if(m.reply_to_message)return onAdmin(m,env);
     return onUser(m,env);
   }
