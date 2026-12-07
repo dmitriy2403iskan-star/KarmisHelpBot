@@ -262,10 +262,19 @@ async function handle(update,env) {
   // Owner-only 3D configuration commands are accepted in the target group.
   // They are checked before the normal support routing.
   if(isOwner(m) && m.text?.startsWith('/modelsetup')){
+    const existing=await env.SUPPORT_KV.get('model:scope');
+    if(existing){
+      let s=null; try{s=JSON.parse(existing);}catch{}
+      return say(env,m.chat.id,
+        '🔒 Зона 3D-проверки уже зафиксирована.\\n\\n'+
+        `Группа: ${s?.chat_id||'—'}\\n`+
+        `Ветка: ${s?.topic_id||'основная'}\\n\\n`+
+        'Другие группы и ветки для 3D-проверки не работают.');
+    }
     await env.SUPPORT_KV.put('model:scope',JSON.stringify({
       chat_id:m.chat.id,topic_id:m.message_thread_id||null
     }));
-    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки.');
+    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки и теперь зафиксирована навсегда.');
   }
   if(isOwner(m) && m.text?.startsWith('/modelrubric')){
     return onAdmin(m,env);
@@ -339,8 +348,17 @@ async function onUser(m,env){
 async function onAdmin(m,env){
   const text=(m.text||'').trim();
   if(isOwner(m)&&m.text?.startsWith('/modelsetup')){
+    const existing=await env.SUPPORT_KV.get('model:scope');
+    if(existing){
+      let s=null; try{s=JSON.parse(existing);}catch{}
+      return say(env,m.chat.id,
+        '🔒 Зона 3D-проверки уже зафиксирована.\\n\\n'+
+        `Группа: ${s?.chat_id||'—'}\\n`+
+        `Ветка: ${s?.topic_id||'основная'}\\n\\n`+
+        'Другие группы и ветки для 3D-проверки не работают.');
+    }
     await env.SUPPORT_KV.put('model:scope',JSON.stringify({chat_id:m.chat.id,topic_id:m.message_thread_id||null}));
-    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки.');
+    return say(env,m.chat.id,'✅ Эта группа/ветка назначена единственной зоной 3D-проверки и теперь зафиксирована навсегда.');
   }
   if(isOwner(m)&&m.text?.startsWith('/modelrubric')){
     const value=m.text.replace(/^\\/modelrubric\\s*/i,'').trim();
