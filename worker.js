@@ -236,8 +236,26 @@ async function handle(update,env) {
   const m=update.message;
   if(!m||!m.chat)return;
 
+  // Group/supergroup mode: completely silent outside the one locked scope.
+  // The first /modelsetup locks the only allowed group/topic.
+  if(m.chat.type==='group'||m.chat.type==='supergroup'){
+    const raw=await env.SUPPORT_KV.get('model:scope');
+    if(!raw){
+      // Not configured yet: do not speak in any group.
+      return;
+    }
+    let scope;
+    try{scope=JSON.parse(raw);}catch{return;}
+    const sameGroup=String(scope.chat_id)===String(m.chat.id);
+    const sameTopic=!scope.topic_id || String(scope.topic_id)===String(m.message_thread_id||'');
+    if(!sameGroup||!sameTopic){
+      return;
+    }
+  }
+
   if(m.new_chat_members){
-    await onBotAddedToGroup(m,env);
+    // Only the already locked target group/topic may receive bot messages.
+    if(await modelScope(env,m)) await onBotAddedToGroup(m,env);
     return;
   }
 
