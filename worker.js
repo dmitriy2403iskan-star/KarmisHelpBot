@@ -3,27 +3,27 @@
 
 const CONFIG = {
   welcome:
-    'Привіт! 👋 Це офіційний бот No Longer Watching.\\n\\n' +
+    'Привіт! 👋 Це офіційний бот No Longer Watching.\n\n' +
     'Гра ще в розробці, релізу поки не було. Обери потрібний розділ нижче.',
   choose: 'Спочатку обери, з якого питання хочеш звернутися до команди 👇',
   write:
-    '✍️ Напиши повідомлення одним або кількома повідомленнями.\\n\\n' +
+    '✍️ Напиши повідомлення одним або кількома повідомленнями.\n\n' +
     'Повідомлення буде передане команді No Longer Watching.',
   banned: 'Вибач, зв’язок із командою недоступний для цього акаунта.',
   faq: [
     {key:'idea', q:'💡 Запропонувати ідею',
-      a:'Маєш ідею для механіки, сюжету, інтерфейсу, атмосфери або іншої частини No Longer Watching?\\n\\nНапиши її своїми словами — команда перегляне пропозицію.'},
+      a:'Маєш ідею для механіки, сюжету, інтерфейсу, атмосфери або іншої частини No Longer Watching?\n\nНапиши її своїми словами — команда перегляне пропозицію.'},
     {key:'contact', q:'👥 Зв’язатися з командою',
       a:'Напиши своє повідомлення — воно буде передане команді No Longer Watching.'}
   ],
   adminHelp:
-    '🎮 No Longer Watching — чат команди.\\n\\n' +
-    '• Відповідай через Reply на звернення — відповідь піде користувачу.\\n' +
-    '• /ban у Reply — заблокувати користувача.\\n' +
-    '• /unban у Reply — розблокувати.\\n' +
-    '• /modelsetup — прив’язати поточну групу/тему для 3D-моделей.\\n' +
-    '• /modelrubric текст — задати критерії якості.\\n' +
-    '• /modelpriority текст — задати правила пріоритету.\\n' +
+    '🎮 No Longer Watching — чат команди.\n\n' +
+    '• Відповідай через Reply на звернення — відповідь піде користувачу.\n' +
+    '• /ban у Reply — заблокувати користувача.\n' +
+    '• /unban у Reply — розблокувати.\n' +
+    '• /modelsetup — прив’язати поточну групу/тему для 3D-моделей.\n' +
+    '• /modelrubric текст — задати критерії якості.\n' +
+    '• /modelpriority текст — задати правила пріоритету.\n' +
     '• /modelstatus — показати налаштування 3D-перевірки.'
 };
 
@@ -85,14 +85,14 @@ async function modelScope(env, m) {
 
 async function sendOwnerModelReport(env, data) {
   const text =
-    '🧊 3D-МОДЕЛЬ\\n\\n' +
-    `Автор: ${data.author}\\n` +
-    `Файл: ${data.filename}\\n` +
-    `Формат: ${data.extension||'—'}\\n` +
-    `Размер: ${data.size||'—'}\\n` +
-    `Качество: ${data.quality||'—'}\\n` +
-    `Приоритет: ${data.priority||'—'}\\n` +
-    `Unity: ${data.unity||'2022.3'}\\n` +
+    '🧊 3D-МОДЕЛЬ\n\n' +
+    `Автор: ${data.author}\n` +
+    `Файл: ${data.filename}\n` +
+    `Формат: ${data.extension||'—'}\n` +
+    `Размер: ${data.size||'—'}\n` +
+    `Качество: ${data.quality||'—'}\n` +
+    `Приоритет: ${data.priority||'—'}\n` +
+    `Unity: ${data.unity||'2022.3'}\n` +
     `Статус: ${data.status||'—'}`;
   return say(env,ADMIN_CHAT_ID,text);
 }
@@ -174,10 +174,10 @@ async function renderAndJudgeModel(env,m) {
 
   if(result.preview_url) {
     const caption =
-      (bad?'❌ Модель требует доработки':'✅ Модель прошла первичную проверку')+'\\n\\n'+
-      `Качество: ${quality}\\nПриоритет: ${priority}\\nЦель: Unity ${env.UNITY_TARGET_VERSION||'2022.3'}`+
-      (issues.length?'\\n\\nПроблемы:\\n• '+issues.join('\\n• '):'')+
-      (fixes.length?'\\n\\nЧто исправить:\\n• '+fixes.join('\\n• '):'');
+      (bad?'❌ Модель требует доработки':'✅ Модель прошла первичную проверку')+'\n\n'+
+      `Качество: ${quality}\nПриоритет: ${priority}\nЦель: Unity ${env.UNITY_TARGET_VERSION||'2022.3'}`+
+      (issues.length?'\n\nПроблемы:\n• '+issues.join('\n• '):'')+
+      (fixes.length?'\n\nЧто исправить:\n• '+fixes.join('\n• '):'');
 
     const img=await fetch(result.preview_url);
     if(img.ok){
@@ -250,7 +250,7 @@ async function onCallback(q,env){
   const match=/^faq:(\\d+)$/.exec(q.data||'');
   const item=match&&CONFIG.faq[Number(match[1])];if(!item)return;
   await env.SUPPORT_KV.put('mode:'+chat,item.key,{expirationTtl:TTL});
-  return say(env,chat,item.a+'\\n\\nНе знайшов відповіді? Просто напиши сюди.',keyboard());
+  return say(env,chat,item.a+'\n\nНе знайшов відповіді? Просто напиши сюди.',keyboard());
 }
 
 async function onUser(m,env){
@@ -267,17 +267,17 @@ async function onUser(m,env){
   if(keyboardModes[text]){
     const mode=keyboardModes[text];await env.SUPPORT_KV.put('mode:'+uid,mode,{expirationTtl:TTL});
     const item=CONFIG.faq.find(x=>x.key===mode);
-    return say(env,m.chat.id,item?item.a+'\\n\\nНе знайшов відповіді? Просто напиши сюди.':CONFIG.write,keyboard());
+    return say(env,m.chat.id,item?item.a+'\n\nНе знайшов відповіді? Просто напиши сюди.':CONFIG.write,keyboard());
   }
   const mode=await env.SUPPORT_KV.get('mode:'+uid);
   if(!mode)return say(env,m.chat.id,CONFIG.choose,menu());
   const name=[m.from.first_name,m.from.last_name].filter(Boolean).join(' ')||'Без імені';
   const labels={idea:'💡 ІДЕЯ',contact:'👥 ЗВ’ЯЗОК З КОМАНДОЮ'};
   const type=labels[mode]||'👥 ЗВ’ЯЗОК З КОМАНДОЮ';
-  const who=`📩 НОВЕ ЗВЕРНЕННЯ\\nТип: ${type}\\nКористувач: ${name}${m.from.username?' @'+m.from.username:''} · ID ${uid}`;
+  const who=`📩 НОВЕ ЗВЕРНЕННЯ\nТип: ${type}\nКористувач: ${name}${m.from.username?' @'+m.from.username:''} · ID ${uid}`;
   const remember=res=>res?.ok?env.SUPPORT_KV.put('m:'+res.result.message_id,JSON.stringify({uid,mode}),{expirationTtl:TTL}):null;
   let sent;
-  if(m.text)sent=await say(env,ADMIN_CHAT_ID,`${who}\\n\\n${m.text}`.slice(0,4000));
+  if(m.text)sent=await say(env,ADMIN_CHAT_ID,`${who}\n\n${m.text}`.slice(0,4000));
   else {
     const media=m.photo||m.video||m.document||m.audio||m.voice||m.animation;
     if(!media)return say(env,m.chat.id,'Надішли текстове повідомлення або медіафайл після вибору розділу.');
@@ -285,7 +285,7 @@ async function onUser(m,env){
   }
   if(!sent?.ok)return say(env,m.chat.id,'Не вдалося передати повідомлення команді. Спробуй ще раз трохи пізніше.');
   await remember(sent);
-  await say(env,m.chat.id,'✅ Повідомлення отримано! Команда No Longer Watching його побачить.\\n\\nЯкщо потрібна відповідь, ми напишемо сюди.',keyboard());
+  await say(env,m.chat.id,'✅ Повідомлення отримано! Команда No Longer Watching його побачить.\n\nЯкщо потрібна відповідь, ми напишемо сюди.',keyboard());
   await env.SUPPORT_KV.delete('mode:'+uid);
 }
 
@@ -309,7 +309,7 @@ async function onAdmin(m,env){
   }
   if(isOwner(m)&&m.text==='/modelstatus'){
     const c=await modelConfig(env);const raw=await env.SUPPORT_KV.get('model:scope');
-    return say(env,m.chat.id,'⚙️ 3D status\\n\\nScope: '+(raw||'не задан')+'\\nUnity: '+(env.UNITY_TARGET_VERSION||'2022.3')+'\\nRender: '+(env.RENDER_SERVICE_URL?'ON':'OFF')+'\\nCloudflare AI: '+(env.CLOUDFLARE_AI_URL?'ON':'OFF')+'\\n\\nRubric: '+c.rubric+'\\nPriority: '+c.priority);
+    return say(env,m.chat.id,'⚙️ 3D status\n\nScope: '+(raw||'не задан')+'\nUnity: '+(env.UNITY_TARGET_VERSION||'2022.3')+'\nRender: '+(env.RENDER_SERVICE_URL?'ON':'OFF')+'\nCloudflare AI: '+(env.CLOUDFLARE_AI_URL?'ON':'OFF')+'\n\nRubric: '+c.rubric+'\nPriority: '+c.priority);
   }
   const r=m.reply_to_message;
   if(!r){
