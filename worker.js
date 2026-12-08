@@ -307,6 +307,19 @@ async function handle(update,env) {
     return;
   }
 
+  if(isOwner(m) && /^\/promolink(?:@\w+)?$/i.test(String(m.text||'').trim())){
+    const link=await getPromoLink(env);
+    if(!link){
+      return say(env,m.chat.id,'❌ Не удалось получить ссылку на бота.');
+    }
+    return say(
+      env,
+      m.chat.id,
+      '🎁 Ссылка на получение промокода:\n\n'+link,
+      {reply_markup:{inline_keyboard:[[{text:'🎁 Получить промокод',url:link}]]}}
+    );
+  }
+
   if(m.text && /^\/help(@\w+)?$/i.test(m.text)){
     await onHelp(m,env);
     return;
