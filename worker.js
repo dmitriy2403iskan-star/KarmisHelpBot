@@ -29,6 +29,14 @@ const CONFIG = {
 
 const JOIN_URL = 'https://tally.so/r/WJ5pXL';
 const ADMIN_CHAT_ID = '8587108876';
+
+// Three one-time promo codes for the game launch.
+const PROMO_CODES = [
+  'NLW-E7XJ4Z0OVL',
+  'NLW-K2QKEWE9LC',
+  'NLW-4HBP75H22A'
+];
+const PROMO_STATE_KEY = 'promo:state:v1';
 const TTL = 60 * 60 * 24 * 30;
 const MODEL_DEFAULTS = {
   rubric:
@@ -350,9 +358,82 @@ async function onCallback(q,env){
   return say(env,chat,item.a+'\n\nНе знайшов відповіді? Просто напиши сюди.',keyboard());
 }
 
+async function getPromoState(env) {
+  const raw = await env.SUPPORT_KV.get(PROMO_STATE_KEY);
+  if (!raw) return {claims:{}};
+  try {
+    const state = JSON.parse(raw);
+    return {claims: state?.claims && typeof state.claims === 'object' ? state.claims : {}};
+  } catch {
+    return {claims:{}};
+  }
+}
+
+async function claimPromo(env, m) {
+  const uid = String(m.from?.id || '');
+  if (!uid) return {ok:false, message:'Не удалось определить пользователя.'};
+
+  const state = await getPromoState(env);
+
+  if (state.claims[uid]) {
+    return {ok:true, code:state.claims[uid], existing:true};
+  }
+
+  const used = new Set(Object.values(state.claims));
+  const available = PROMO_CODES.filter(code => !used.has(code));
+  if (!available.length) return {ok:false, exhausted:true};
+
+  const code = available[Math.floor(Math.random() * available.length)];
+  state.claims[uid] = code;
+  await env.SUPPORT_KV.put(PROMO_STATE_KEY, JSON.stringify(state));
+
+  return {ok:true, code, existing:false};
+}
+
+async function getPromoLink(env) {
+  const me = await api(env,'getMe',{});
+  if (!me?.ok || !me.result?.username) return null;
+  return 'https://t.me/' + me.result.username + '?start=promo';
+}
+
+async function onPromoStart(m,env) {
+  const result = await claimPromo(env,m);
+
+  if (result.exhausted) {
+    return say(env,m.chat.id,'🎁 Все 3 промокода уже разобраны. Больше промокодов не осталось.');
+  }
+
+  if (!result.ok) {
+    return say(env,m.chat.id,'❌ Не удалось выдать промокод. Попробуй ещё раз.');
+  }
+
+  if (!result.existing) {
+    const name=[m.from.first_name,m.from.last_name].filter(Boolean).join(' ')||'Без имени';
+    const username=m.from.username ? '@'+m.from.username : 'без username';
+    await say(
+      env,
+      ADMIN_CHAT_ID,
+      '🎁 НОВЫЙ ПРОМОКОД\n\n' +
+      'Пользователь: '+name+' '+username+'\n' +
+      'ID: '+String(m.from.id)+'\n' +
+      'Промокод: '+result.code
+    );
+  }
+
+  return say(
+    env,
+    m.chat.id,
+    '🎁 Твой промокод:\n\n' + result.code +
+    '\n\nСохрани его. Он будет действовать при выпуске игры.'
+  );
+}
+
 async function onUser(m,env){
   const uid=m.from.id;
   if(await env.SUPPORT_KV.get('ban:'+uid))return say(env,m.chat.id,CONFIG.banned);
+  if(m.text&&/^\\/start(?:@\\w+)?\\s+promo(?:\\s|$)/i.test(m.text)){
+    return onPromoStart(m,env);
+  }
   if(m.text&&/^\\/(start|help|faq)(@\\w+)?(\\s|$)/i.test(m.text)){
     await env.SUPPORT_KV.delete('mode:'+uid);
     return say(env,m.chat.id,CONFIG.welcome,menu());
@@ -404,6 +485,17 @@ async function onAdmin(m,env){
     const c=await modelConfig(env);const binding=await getModelBinding(env);
     return say(env,m.chat.id,'⚙️ 3D status\n\nScope: '+(binding?JSON.stringify(binding):'не задан')+'\nUnity: '+(env.UNITY_TARGET_VERSION||'2022.3')+'\nRender: '+(env.RENDER_SERVICE_URL?'ON':'OFF')+'\nCloudflare AI: '+(env.CLOUDFLARE_AI_URL?'ON':'OFF')+'\n\nRubric: '+c.rubric+'\nPriority: '+c.priority);
   }
+  if(isOwner(m)&&/^\\/promolink(?:@\\w+)?$/i.test(text)){
+    const link=await getPromoLink(env);
+    if(!link)return say(env,m.chat.id,'❌ Не удалось получить ссылку на бота.');
+    return say(
+      env,
+      m.chat.id,
+      '🎁 Ссылка на получение промокода:\n\n'+link,
+      {reply_markup:{inline_keyboard:[[{text:'🎁 Получить промокод',url:link}]]}}
+    );
+  }
+
   const r=m.reply_to_message;
   if(!r){
     if(/^\\/(start|help)(@\\w+)?(\\s|$)/i.test(text))return say(env,m.chat.id,CONFIG.adminHelp);
