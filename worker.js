@@ -320,6 +320,11 @@ async function handle(update,env) {
     );
   }
 
+  // Non-owner /promolink is silently ignored.
+  if(/^\/promolink(?:@\w+)?$/i.test(String(m.text||'').trim())){
+    return;
+  }
+
   if(m.text && /^\/help(@\w+)?$/i.test(m.text)){
     await onHelp(m,env);
     return;
