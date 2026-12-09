@@ -1,7 +1,10 @@
 name = "karmishelpbot"
-main = "worker.js"
-compatibility_date = "2025-06-01"
+main = "src/index.js"
+compatibility_date = "2026-12-08"
 
-[[kv_namespaces]]
-binding = "SUPPORT_KV"
-id = "a0f18a4cf68b47f887e9841fba1483f7"
+kv_namespaces = [
+  { binding = "SUPPORT_KV", id = "a0f18a4cf68b47f887e9841fba1483f7" }
+]
+
+[browser]
+binding = "BROWSER"
