@@ -17,9 +17,12 @@ import {
   acquireBrowser, releaseBrowser, normalizePath, extensionOf, withTimeout, browserStats
 } from "./render3d.js";
 import { softRender, NeedBrowserError } from "./softrender.js";
+import {
+  AI_NAME, AI_DEFAULT_MODEL, askAi, resetAiHistory, aiStatusText, getKnowledge, isAiEnabled
+} from "./ai.js";
 
 var CONFIG = {
-  welcome: "Привіт! 👋 Це офіційний бот No Longer Watching.\n\nГра ще в розробці, релізу поки не було. Обери потрібний розділ нижче.",
+  welcome: "Привіт! 👋 Це офіційний бот No Longer Watching.\n\nГра ще в розробці, релізу поки не було. Обери потрібний розділ нижче.\n\n🤖 Є питання про гру? Запитай No Longer Watching AI — він відповідає одразу.",
   choose: "Спочатку обери, з якого питання хочеш звернутися до команди 👇",
   write: "✍️ Напиши повідомлення одним або кількома повідомленнями.\n\nПовідомлення буде передане команді No Longer Watching.",
   banned: "Вибач, зв'язок із командою недоступний для цього акаунта.",
@@ -37,6 +40,15 @@ var CONFIG = {
     "• /promostats — хто і коли отримав код.\n" +
     "• /resetpromo — обнулити лічильник і почати роздачу заново.\n" +
     "• /setpromocodes КОД1, КОД2, КОД3 — змінити коди без передеплою.\n\n" +
+    "No Longer Watching AI:\n" +
+    "• /ai питання — перевірити, як відповідає AI.\n" +
+    "• /aistatus — стан AI, модель, статистика за сьогодні.\n" +
+    "• /aiknow текст — ЗАМІНИТИ базу знань AI (тільки публічна інфа, без спойлерів!).\n" +
+    "• /aiknowadd текст — дописати до бази знань.\n" +
+    "• /aiknowshow — показати поточну базу знань.\n" +
+    "• /aiknowreset — повернути стандартну базу знань.\n" +
+    "• /aimodel [@cf/...] — показати або змінити модель (без аргументу — стандартна).\n" +
+    "• /aioff, /aion — вимкнути / увімкнути AI для користувачів.\n\n" +
     "3D-рендер:\n" +
     "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
     "• /status — статус рендеру: що рендериться зараз, останні рендери, ліміт браузера.\n" +
@@ -85,6 +97,7 @@ async function sendPhotoBuffer(env, chatId, replyToMessageId, bytes, caption, th
 var menu = () => ({
   reply_markup: {
     inline_keyboard: [
+      [{ text: "🤖 " + AI_NAME, callback_data: "ai" }],
       ...CONFIG.faq.map((f, i) => [{ text: f.q, callback_data: "faq:" + i }]),
       [{ text: "🧑‍🎨 Вступити до команди", url: JOIN_URL }],
       [{ text: "✍️ Написати команді", callback_data: "write" }]
@@ -92,9 +105,13 @@ var menu = () => ({
   }
 });
 
+var AI_KEY = "🤖 " + AI_NAME;
+var AI_INTRO = "🤖 " + AI_NAME + " на зв'язку!\n\nЗапитай що завгодно про гру: сюжет, героїв, розробку, як долучитися. Просто напиши питання.\n\n/new — почати розмову спочатку.";
+
 var keyboard = () => ({
   reply_markup: {
     keyboard: [
+      [{ text: AI_KEY }],
       [{ text: "💡 Запропонувати ідею" }, { text: "👥 Зв'язатися з командою" }],
       [{ text: "🧑‍🎨 Вступити до команди" }],
       [{ text: "✍️ Написати команді" }]
@@ -589,6 +606,10 @@ async function onCallback(q, env) {
   await api(env, "answerCallbackQuery", { callback_query_id: q.id });
   const chat = q.message?.chat?.id;
   if (!chat) return;
+  if (q.data === "ai") {
+    await env.SUPPORT_KV.put("mode:" + chat, "ai", { expirationTtl: TTL });
+    return say(env, chat, AI_INTRO, keyboard());
+  }
   if (q.data === "write") {
     await env.SUPPORT_KV.put("mode:" + chat, "contact", { expirationTtl: TTL });
     return say(env, chat, CONFIG.write, keyboard());
@@ -613,6 +634,20 @@ async function onUser(m, env) {
   }
 
   const text = (m.text || "").trim();
+
+  // No Longer Watching AI
+  const aiCmd = /^\/ai(@\w+)?(\s+([\s\S]*))?$/i.exec(text);
+  if (text === AI_KEY || aiCmd) {
+    await env.SUPPORT_KV.put("mode:" + uid, "ai", { expirationTtl: TTL });
+    if (aiCmd && aiCmd[3]) return replyAi(m, env, aiCmd[3]);
+    return say(env, m.chat.id, AI_INTRO, keyboard());
+  }
+  if (/^\/new(@\w+)?$/i.test(text)) {
+    await resetAiHistory(env, uid);
+    await env.SUPPORT_KV.put("mode:" + uid, "ai", { expirationTtl: TTL });
+    return say(env, m.chat.id, "🔄 Почнемо спочатку. Яке в тебе питання про No Longer Watching?", keyboard());
+  }
+
   const keyboardModes = {
     "💡 Запропонувати ідею": "idea",
     "👥 Зв'язатися з командою": "contact",
@@ -634,6 +669,11 @@ async function onUser(m, env) {
   const mode = await env.SUPPORT_KV.get("mode:" + uid);
   if (!mode)
     return say(env, m.chat.id, CONFIG.choose, menu());
+
+  if (mode === "ai") {
+    if (!m.text) return say(env, m.chat.id, "🤖 AI розуміє лише текст. Напиши питання словами 🙂", keyboard());
+    return replyAi(m, env, text);
+  }
 
   const name = [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || "Без імені";
   const labels = { idea: "💡 ІДЕЯ", contact: "👥 ЗВ'ЯЗОК З КОМАНДОЮ" };
@@ -661,8 +701,59 @@ async function onUser(m, env) {
   await env.SUPPORT_KV.delete("mode:" + uid);
 }
 
+async function replyAi(m, env, question, { owner = false } = {}) {
+  if (!owner && !(await isAiEnabled(env)))
+    return say(env, m.chat.id, "🤖 AI тимчасово вимкнено. Натисни «✍️ Написати команді» — команда відповість.", keyboard());
+  await api(env, "sendChatAction", { chat_id: m.chat.id, action: "typing" });
+  const res = await askAi(env, m.from.id, question, { isOwner: owner });
+  return say(env, m.chat.id, res.text, owner ? { reply_to_message_id: m.message_id } : keyboard());
+}
+
+async function onAdminAi(m, env, text) {
+  const cmd = /^\/(ai|aistatus|aiknow|aiknowadd|aiknowshow|aiknowreset|aimodel|aioff|aion|new)(@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+  if (!cmd) return false;
+  const name = cmd[1].toLowerCase();
+  const arg = (cmd[3] || "").trim();
+  const chat = m.chat.id;
+  if (name === "ai") {
+    if (!arg) { await say(env, chat, "Напиши так: /ai питання"); return true; }
+    await replyAi(m, env, arg, { owner: true });
+    return true;
+  }
+  if (name === "new") { await resetAiHistory(env, m.from.id); await say(env, chat, "🔄 Історію розмови з AI очищено."); return true; }
+  if (name === "aistatus") { await say(env, chat, await aiStatusText(env)); return true; }
+  if (name === "aioff") { await env.SUPPORT_KV.put("ai:off", "1"); await say(env, chat, "⏸ AI вимкнено для користувачів. /aion — увімкнути."); return true; }
+  if (name === "aion") { await env.SUPPORT_KV.delete("ai:off"); await say(env, chat, "✅ AI увімкнено."); return true; }
+  if (name === "aiknowshow") {
+    const k = await getKnowledge(env);
+    const custom = await env.SUPPORT_KV.get("ai:knowledge");
+    await say(env, chat, `📚 База знань AI (${custom ? "власна" : "стандартна"}, ${k.length} симв.):`);
+    for (let i = 0; i < k.length; i += 3800) await say(env, chat, k.slice(i, i + 3800));
+    return true;
+  }
+  if (name === "aiknowreset") { await env.SUPPORT_KV.delete("ai:knowledge"); await say(env, chat, "↩️ Повернув стандартну базу знань."); return true; }
+  if (name === "aiknow" || name === "aiknowadd") {
+    if (!arg) { await say(env, chat, `Напиши так: /${name} текст\n\nТільки публічна інформація — AI бачать усі користувачі. Без спойлерів, бюджету, внутрішніх планів.`); return true; }
+    const base = name === "aiknowadd" ? (await getKnowledge(env)) + "\n\n" + arg : arg;
+    if (base.length > 20000) { await say(env, chat, `❌ Задовга база знань (${base.length} симв., максимум 20000).`); return true; }
+    await env.SUPPORT_KV.put("ai:knowledge", base);
+    await say(env, chat, `✅ Базу знань ${name === "aiknowadd" ? "доповнено" : "замінено"} (${base.length} симв.). Перевір: /ai питання`);
+    return true;
+  }
+  if (name === "aimodel") {
+    if (!arg) { await env.SUPPORT_KV.delete("ai:model"); await say(env, chat, `Модель: стандартна (${AI_DEFAULT_MODEL}).`); return true; }
+    if (!/^@(cf|hf)\/[\w.\-]+\/[\w.\-]+$/.test(arg)) { await say(env, chat, "❌ Формат: /aimodel @cf/автор/модель"); return true; }
+    await env.SUPPORT_KV.put("ai:model", arg);
+    await say(env, chat, `✅ Модель змінено на ${arg}. Якщо вона не відповідатиме, бот автоматично візьме резервну.`);
+    return true;
+  }
+  return false;
+}
+
 async function onAdminTop(m, env) {
   const text = (m.text || "").trim();
+
+  if (await onAdminAi(m, env, text)) return;
 
   if (/^\/(start|help)(@\w+)?(\s|$)/i.test(text))
     return say(env, m.chat.id, CONFIG.adminHelp);

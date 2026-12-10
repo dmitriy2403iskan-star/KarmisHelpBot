@@ -11,6 +11,10 @@ kv_namespaces = [
 [browser]
 binding = "BROWSER"
 
+# Workers AI — помічник "No Longer Watching AI" (src/ai.js)
+[ai]
+binding = "AI"
+
 # Workers Paid: до 60 с процесорного часу на запит (рендер 3D у воркері)
 [limits]
 cpu_ms = 60000
