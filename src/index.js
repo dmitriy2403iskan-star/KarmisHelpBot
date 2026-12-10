@@ -372,15 +372,13 @@ function threadOf(m) {
 async function maybeHandleGroupSetup(m, env) {
   const text = (m.text || "").trim();
   if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus)(@\w+)?(\s|$)/i.test(text)) return false;
+  // У чужих групах — повна тиша: нічого не пишемо і не показуємо жодних ID
+  if (String(m.chat.id) !== TEAM_GROUP_ID) return true;
   if (/^\/chatid/i.test(text)) {
     await say(env, m.chat.id, `ID цього чату: ${m.chat.id}`, replyTo(m));
     return true;
   }
   if (/^\/setmodelgroup/i.test(text)) {
-    if (String(m.chat.id) !== TEAM_GROUP_ID) {
-      await say(env, m.chat.id, `⛔ Ця група не дозволена. Бот працює лише в групі команди (ID ${TEAM_GROUP_ID}). Тут він мовчить.`, replyTo(m));
-      return true;
-    }
     await env.SUPPORT_KV.put("model:group", TEAM_GROUP_ID);
     const thread = threadOf(m);
     if (thread) await env.SUPPORT_KV.put("model:thread", thread);
