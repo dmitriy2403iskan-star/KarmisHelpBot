@@ -1,6 +1,7 @@
 name = "karmishelpbot"
 main = "src/index.js"
 compatibility_date = "2026-12-08"
+keep_vars = true
 
 kv_namespaces = [
   { binding = "SUPPORT_KV", id = "a0f18a4cf68b47f887e9841fba1483f7" }

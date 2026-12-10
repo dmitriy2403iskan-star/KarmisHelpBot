@@ -28,6 +28,8 @@ var CONFIG = {
     "• /ban у Reply — заблокувати користувача.\n" +
     "• /unban у Reply — розблокувати.\n\n" +
     "Промо:\n" +
+    "• /promolink — єдине посилання на промокоди (для поста в канал).\n" +
+    "• /promopost @канал [текст] — бот сам опублікує пост із кнопкою в канал (бот має бути адміном каналу).\n" +
     "• /promostats — хто і коли отримав код.\n" +
     "• /resetpromo — обнулити лічильник і почати роздачу заново.\n" +
     "• /setpromocodes КОД1, КОД2, КОД3 — змінити коди без передеплою.\n\n" +
@@ -109,7 +111,7 @@ async function handle(update, env) {
 
   // Промо-посилання перевіряємо ДО маршрутизації в адмінку —
   // так власник теж може отримати свій промокод по ?start=promo
-  if (m.text && /^\/start(@\w+)?\s+promo(\s|$)/i.test(m.text)) {
+  if (isPromoStart(m.text)) {
     return handlePromoStart(m, env);
   }
 
@@ -309,14 +311,49 @@ async function maybeHandleModelUpload(m, env) {
 }
 
 // ===== Промо-код =====
+// Схема: одне спільне посилання https://t.me/<бот>?start=promo публікується в канал.
+// Кожен, хто натискає, відкриває бота → Telegram надсилає "/start promo" →
+// бот видає цьому користувачу ОКРЕМИЙ код зі списку. Один користувач = один код.
+// Коли всі коди (ліміт = кількість кодів, зараз 3) роздані — бот повідомляє, що їх більше немає.
+var PROMO_PAYLOAD = "promo";
+
 async function getPromoCodes(env) {
   const raw = await env.SUPPORT_KV.get("promo:codes");
-  return raw ? JSON.parse(raw) : PROMO_DEFAULT_CODES;
+  if (raw) {
+    try {
+      const codes = JSON.parse(raw);
+      if (Array.isArray(codes) && codes.length) return codes;
+    } catch {}
+  }
+  return PROMO_DEFAULT_CODES;
 }
 
 async function getPromoState(env) {
   const raw = await env.SUPPORT_KV.get("promo:state");
-  return raw ? JSON.parse(raw) : { given: 0, claimedBy: [] };
+  let state;
+  try { state = raw ? JSON.parse(raw) : null; } catch { state = null; }
+  if (!state || !Array.isArray(state.claimedBy)) state = { given: 0, claimedBy: [] };
+  state.given = state.claimedBy.length;
+  return state;
+}
+
+async function getBotUsername(env) {
+  if (env.BOT_USERNAME) return String(env.BOT_USERNAME).replace(/^@/, "");
+  const cached = await env.SUPPORT_KV.get("bot:username");
+  if (cached) return cached;
+  const me = await api(env, "getMe", {});
+  const username = me?.ok ? me.result?.username : null;
+  if (username) await env.SUPPORT_KV.put("bot:username", username, { expirationTtl: TTL });
+  return username || null;
+}
+
+async function getPromoLink(env) {
+  const username = await getBotUsername(env);
+  return username ? `https://t.me/${username}?start=${PROMO_PAYLOAD}` : null;
+}
+
+function isPromoStart(text) {
+  return /^\/start(@\w+)?\s+promo(\s|$)/i.test(String(text || "").trim());
 }
 
 function formatUser(from) {
@@ -325,31 +362,83 @@ function formatUser(from) {
   return `ID: ${from.id}\nІм'я: ${name}\nUsername: ${username}`;
 }
 
-async function handlePromoStart(m, env) {
-  const uid = m.from.id;
-  const chatId = m.chat.id;
+var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Видача коду. KV не має транзакцій, тому:
+//  1) код, вже виданий користувачу, зберігається ще й окремим ключем promo:user:<id>
+//     (повторне натискання завжди повертає ТОЙ САМИЙ код);
+//  2) після запису стан перечитується — якщо хтось одночасно забрав той самий код,
+//     пробуємо ще раз з наступним вільним кодом.
+async function claimPromo(env, from) {
+  const uid = String(from.id);
+  const existing = await env.SUPPORT_KV.get("promo:user:" + uid);
+  if (existing) return { status: "existing", code: existing };
+
   const codes = await getPromoCodes(env);
-  const state = await getPromoState(env);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = await getPromoState(env);
+    const mine = state.claimedBy.find((u) => String(u.id) === uid);
+    if (mine) {
+      const code = mine.code ?? codes[state.claimedBy.indexOf(mine)];
+      if (code) await env.SUPPORT_KV.put("promo:user:" + uid, code);
+      return { status: "existing", code };
+    }
 
-  if (state.claimedBy.some((u) => u.id === uid)) {
-    await say(env, chatId, "Ти вже отримував промокод за цим посиланням.");
-    await say(env, ADMIN_CHAT_ID, `⚠️ Повторна спроба (вже отримав код раніше)\n\n${formatUser(m.from)}`);
+    const used = new Set(state.claimedBy.map((u, i) => u.code ?? codes[i]));
+    const free = codes.filter((c) => !used.has(c));
+    if (!free.length) return { status: "exhausted", total: codes.length };
+
+    const code = free[0];
+    state.claimedBy.push({
+      id: from.id,
+      code,
+      name: [from.first_name, from.last_name].filter(Boolean).join(" ") || null,
+      username: from.username || null,
+      at: Date.now()
+    });
+    state.given = state.claimedBy.length;
+    await env.SUPPORT_KV.put("promo:state", JSON.stringify(state));
+
+    await sleep(150 + Math.floor(Math.random() * 250));
+    const check = await getPromoState(env);
+    const holders = check.claimedBy.filter((u) => u.code === code);
+    if (holders.length && String(holders[0].id) === uid) {
+      await env.SUPPORT_KV.put("promo:user:" + uid, code);
+      return { status: "new", code, given: check.claimedBy.length, total: codes.length };
+    }
+    // конфлікт — хтось інший встиг першим, пробуємо знову
+  }
+  return { status: "error" };
+}
+
+async function handlePromoStart(m, env) {
+  const chatId = m.chat.id;
+  if (m.chat.type !== "private" || !m.from) return;
+  if (await env.SUPPORT_KV.get("ban:" + m.from.id)) return say(env, chatId, CONFIG.banned);
+  await addUserIfNew(env, m.from.id, m.from);
+
+  const res = await claimPromo(env, m.from);
+
+  if (res.status === "existing") {
+    return say(env, chatId, `🎟 Ти вже отримав свій промокод:\n\n${res.code}\n\nОдин користувач — один код.`);
+  }
+
+  if (res.status === "exhausted") {
+    await say(env, chatId, "😔 На жаль, усі промокоди вже розібрали.");
+    await say(env, ADMIN_CHAT_ID, `🚫 Спроба після вичерпання ліміту (${res.total}/${res.total})\n\n${formatUser(m.from)}`);
     return;
   }
 
-  if (state.given >= codes.length) {
-    await say(env, chatId, "😔 На жаль, промокоди за цим посиланням закінчилися.");
-    await say(env, ADMIN_CHAT_ID, `🚫 Спроба після вичерпання ліміту (${state.given}/${codes.length})\n\n${formatUser(m.from)}`);
-    return;
+  if (res.status !== "new") {
+    return say(env, chatId, "⚠️ Не вдалося видати промокод. Спробуй ще раз через хвилину.");
   }
 
-  const code = codes[state.given];
-  state.given += 1;
-  state.claimedBy.push({ id: uid, at: Date.now() });
-  await env.SUPPORT_KV.put("promo:state", JSON.stringify(state));
+  await say(env, chatId, `🎉 Твій особистий промокод:\n\n${res.code}\n\nЗбережи його — цей код закріплений за тобою.`);
+  await say(env, ADMIN_CHAT_ID, `✅ Видано промокод ${res.given}/${res.total}: ${res.code}\n\n${formatUser(m.from)}`);
+}
 
-  await say(env, chatId, `🎉 Твій промокод: ${code}`);
-  await say(env, ADMIN_CHAT_ID, `✅ Видано промокод ${state.given}/${codes.length}: ${code}\n\n${formatUser(m.from)}`);
+function promoButton(link) {
+  return { reply_markup: { inline_keyboard: [[{ text: "🎁 Отримати промокод", url: link }]] } };
 }
 
 // ===== Користувачі (для статистики і розсилки) =====
@@ -388,10 +477,6 @@ async function onUser(m, env) {
 
   if (await env.SUPPORT_KV.get("ban:" + uid))
     return say(env, m.chat.id, CONFIG.banned);
-
-  if (m.text && /^\/start(@\w+)?\s+promo(\s|$)/i.test(m.text)) {
-    return handlePromoStart(m, env);
-  }
 
   if (m.text && /^\/(start|help|faq)(@\w+)?(\s|$)/i.test(m.text)) {
     await env.SUPPORT_KV.delete("mode:" + uid);
@@ -467,17 +552,44 @@ async function onAdminTop(m, env) {
     const codes = await getPromoCodes(env);
     const promo = await getPromoState(env);
     const lines = promo.claimedBy.map((u, i) =>
-      `${i + 1}. ID ${u.id} — код "${codes[i] ?? "?"}" — ${new Date(u.at).toLocaleString("uk-UA")}`
+      `${i + 1}. ID ${u.id}${u.username ? " @" + u.username : ""} — код "${u.code ?? codes[i] ?? "?"}" — ${new Date(u.at).toLocaleString("uk-UA")}`
     );
+    const link = await getPromoLink(env);
     return say(env, m.chat.id,
       `🎟 Промо-статистика\n\nВидано: ${promo.given}/${codes.length}\nКоди: ${codes.join(", ")}\n\n` +
-      (lines.join("\n") || "Ще ніхто не отримав код.")
+      (lines.join("\n") || "Ще ніхто не отримав код.") +
+      (link ? `\n\nПосилання: ${link}` : "")
     );
   }
 
   if (/^\/resetpromo(@\w+)?(\s|$)/i.test(text)) {
+    const old = await getPromoState(env);
+    for (const u of old.claimedBy) await env.SUPPORT_KV.delete("promo:user:" + u.id);
     await env.SUPPORT_KV.delete("promo:state");
     return say(env, m.chat.id, "♻️ Промо-лічильник скинуто. Усі слоти знову доступні.");
+  }
+
+  if (/^\/promolink(@\w+)?(\s|$)/i.test(text)) {
+    const link = await getPromoLink(env);
+    if (!link) return say(env, m.chat.id, "❌ Не вдалося отримати username бота (перевір BOT_TOKEN).");
+    const codes = await getPromoCodes(env);
+    const promo = await getPromoState(env);
+    return say(env, m.chat.id,
+      `🎁 Єдине посилання на промокоди (встав у пост каналу):\n\n${link}\n\n` +
+      `Кожен, хто натисне, отримає свій окремий код. Видано: ${promo.given}/${codes.length}.\n\n` +
+      `Або перешли в канал повідомлення нижче 👇`
+    ).then(() => say(env, m.chat.id, "🎁 Забирай свій промокод — кількість обмежена!", promoButton(link)));
+  }
+
+  const postMatch = /^\/promopost(@\w+)?\s+(@[\w\d_]+|-100\d+)(?:\s+([\s\S]+))?$/i.exec(text);
+  if (postMatch) {
+    const link = await getPromoLink(env);
+    if (!link) return say(env, m.chat.id, "❌ Не вдалося отримати username бота (перевір BOT_TOKEN).");
+    const postText = postMatch[3] || "🎁 Забирай свій промокод — кількість обмежена!";
+    const res = await say(env, postMatch[2], postText, promoButton(link));
+    return say(env, m.chat.id, res?.ok
+      ? `✅ Пост із кнопкою опубліковано в ${postMatch[2]}.`
+      : `❌ Не вдалося опублікувати: ${res?.description || "невідома помилка"}.\nДодай бота адміністратором каналу з правом публікації.`);
   }
 
   const setMatch = /^\/setpromocodes(@\w+)?\s+([\s\S]+)$/i.exec(text);
