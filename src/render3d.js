@@ -367,6 +367,34 @@ export async function acquireBrowser(env) {
   return withTimeout(puppeteer.launch(env.BROWSER, { keep_alive: KEEP_ALIVE_MS }), 25000, "запуск браузера");
 }
 
+// Стан браузерного сервісу Cloudflare для команди /status
+export async function browserStats(env) {
+  const out = { limits: null, active: null, usedTodayMs: null, sessionsToday: null, error: null };
+  const errs = [];
+  await Promise.all([
+    withTimeout(puppeteer.limits(env.BROWSER), 5000, "limits").then((l) => { out.limits = l; }, (e) => errs.push(e.message)),
+    withTimeout(puppeteer.sessions(env.BROWSER), 5000, "sessions").then((a) => { out.active = a; }, (e) => errs.push(e.message)),
+    withTimeout(puppeteer.history(env.BROWSER), 5000, "history").then((h) => {
+      const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+      const from = dayStart.getTime();
+      let ms = 0, n = 0;
+      for (const sess of h || []) {
+        const start = Math.max(Number(sess.startTime) || 0, from);
+        const end = Number(sess.endTime) || Date.now();
+        if (end > start) { ms += end - start; n++; }
+      }
+      out.usedTodayMs = ms; out.sessionsToday = n;
+    }, (e) => errs.push(e.message))
+  ]);
+  // активні сесії теж «їдять» час
+  if (out.active && out.usedTodayMs != null) {
+    const from = new Date().setUTCHours(0, 0, 0, 0);
+    for (const sess of out.active) out.usedTodayMs += Date.now() - Math.max(Number(sess.startTime) || Date.now(), from);
+  }
+  if (errs.length) out.error = errs.join("; ");
+  return out;
+}
+
 // Відпускаємо браузер, але НЕ закриваємо — наступний файл відрендериться швидше
 export async function releaseBrowser(browser) {
   try { await browser.disconnect(); } catch { try { await browser.close(); } catch {} }

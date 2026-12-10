@@ -14,7 +14,7 @@
 
 import {
   isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES,
-  acquireBrowser, releaseBrowser, normalizePath, extensionOf, withTimeout
+  acquireBrowser, releaseBrowser, normalizePath, extensionOf, withTimeout, browserStats
 } from "./render3d.js";
 
 var CONFIG = {
@@ -38,6 +38,7 @@ var CONFIG = {
     "• /setpromocodes КОД1, КОД2, КОД3 — змінити коди без передеплою.\n\n" +
     "3D-рендер:\n" +
     "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
+    "• /status — статус рендеру: що рендериться зараз, останні рендери, ліміт браузера.\n" +
     "• /modelstatus — перевірити, чи все налаштовано.\n" +
     "• /chatid — показати ID групи.\n\n" +
     "Загальне:\n" +
@@ -196,11 +197,106 @@ async function modelStatusText(env, chat) {
     "Щоб бот бачив файли в групі, зроби його адміністратором групи або вимкни privacy mode у @BotFather (/setprivacy → Disable).";
 }
 
+// ===== Статус рендеру (/status) =====
+var RENDER_STALE_MS = 3 * 60 * 1000;
+var RENDER_RECENT_MAX = 10;
+
+async function kvJson(env, key, fallback) {
+  try { const raw = await env.SUPPORT_KV.get(key); return raw ? JSON.parse(raw) : fallback; } catch { return fallback; }
+}
+
+async function trackRender(env, id, patch) {
+  const active = await kvJson(env, "render:active", {});
+  active[id] = Object.assign(active[id] || {}, patch, { updated: Date.now() });
+  // прибираємо дуже старі записи, щоб об'єкт не ріс
+  for (const [k, v] of Object.entries(active)) if (Date.now() - (v.updated || 0) > 24 * 3600 * 1000) delete active[k];
+  await env.SUPPORT_KV.put("render:active", JSON.stringify(active));
+}
+
+async function finishRender(env, id, summary) {
+  const active = await kvJson(env, "render:active", {});
+  const job = Object.assign({}, active[id] || {}, summary, { finished: Date.now() });
+  delete active[id];
+  await env.SUPPORT_KV.put("render:active", JSON.stringify(active));
+  const recent = await kvJson(env, "render:recent", []);
+  recent.unshift(job);
+  await env.SUPPORT_KV.put("render:recent", JSON.stringify(recent.slice(0, RENDER_RECENT_MAX)));
+}
+
+function ago(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + " с";
+  if (s < 3600) return Math.floor(s / 60) + " хв " + (s % 60) + " с";
+  return Math.floor(s / 3600) + " год " + Math.floor((s % 3600) / 60) + " хв";
+}
+
+async function renderStatusText(env) {
+  const [active, recent, bs] = await Promise.all([
+    kvJson(env, "render:active", {}),
+    kvJson(env, "render:recent", []),
+    env.BROWSER ? browserStats(env) : Promise.resolve(null)
+  ]);
+  const now = Date.now();
+  const lines = ["📊 Статус рендеру 3D", ""];
+
+  // зависли довше 3 хв — Cloudflare обірвав воркер; переносимо в історію з поміткою
+  const staleIds = Object.keys(active).filter((k) => now - (active[k].updated || 0) >= RENDER_STALE_MS);
+  if (staleIds.length) {
+    for (const k of staleIds) {
+      const j = active[k];
+      recent.unshift(Object.assign({}, j, { ok: false, finished: j.updated, error: `обірвано на етапі «${j.stage || "?"}» (воркер зупинився без відповіді)` }));
+      delete active[k];
+    }
+    recent.sort((a, b) => (b.finished || 0) - (a.finished || 0));
+    recent.length = Math.min(recent.length, RENDER_RECENT_MAX);
+    await env.SUPPORT_KV.put("render:active", JSON.stringify(active));
+    await env.SUPPORT_KV.put("render:recent", JSON.stringify(recent));
+  }
+
+  const act = Object.values(active).sort((a, b) => a.started - b.started);
+  lines.push(`▶️ Зараз рендериться: ${act.length}`);
+  for (const j of act) {
+    lines.push(`• ${j.file} — ${j.user || "?"} — етап «${j.stage || "?"}», ${ago(now - j.started)}`);
+  }
+
+  lines.push("", "🕘 Останні рендери:");
+  if (!recent.length) lines.push("• ще не було");
+  for (const j of recent) {
+    const icon = j.ok ? "✅" : "❌";
+    const dur = j.finished && j.started ? ago(j.finished - j.started) : "?";
+    lines.push(`${icon} ${j.file} — ${j.user || "?"} — ${dur}, ${ago(now - j.finished)} тому` +
+      (j.models ? ` — моделей ${j.rendered || 0}/${j.models}` : "") +
+      (j.how ? ` (${j.how})` : "") +
+      (j.error ? `\n   ↳ ${String(j.error).slice(0, 200)}` : ""));
+  }
+
+  lines.push("", "🌐 Браузер Cloudflare:");
+  if (!bs) lines.push("• Browser Rendering не підключено ❌");
+  else {
+    if (bs.usedTodayMs != null) {
+      const usedMin = bs.usedTodayMs / 60000;
+      lines.push(`• Використано сьогодні (UTC): ${usedMin.toFixed(1)} хв із 10 хв безкоштовних` + (usedMin >= 10 ? " ⚠️ ліміт вичерпано" : "") + ` — сесій: ${bs.sessionsToday}`);
+    }
+    if (bs.active) lines.push(`• Відкритих сесій: ${bs.active.length}` + (bs.active.length ? ` (зайнятих: ${bs.active.filter((x) => x.connectionId).length})` : ""));
+    if (bs.limits) {
+      lines.push(`• Макс. одночасно: ${bs.limits.maxConcurrentSessions}, можна запустити ще: ${bs.limits.allowedBrowserAcquisitions}` +
+        (bs.limits.timeUntilNextAllowedBrowserAcquisition > 0 ? `, наступний запуск через ${ago(bs.limits.timeUntilNextAllowedBrowserAcquisition)}` : ""));
+    }
+    if (bs.error) lines.push(`• Не вдалося отримати частину даних: ${bs.error.slice(0, 200)}`);
+  }
+  return lines.join("\n");
+}
+
+function isStatusCommand(text) {
+  return /^\/(status|renderstatus)(@\w+)?(\s|$)/i.test(text);
+}
+
 async function handleModelGroup(m, env, ctx) {
   const text = (m.text || "").trim();
   if (/^\/modelstatus(@\w+)?(\s|$)/i.test(text)) return say(env, m.chat.id, await modelStatusText(env, m.chat.id), replyTo(m));
+  if (isStatusCommand(text)) return say(env, m.chat.id, await renderStatusText(env), replyTo(m));
   if (/^\/(help|start)(@\w+)?(\s|$)/i.test(text))
-    return say(env, m.chat.id, "🧊 Надішли файл .glb / .gltf / .obj / .stl або .zip з моделями (до 20 МБ) — я відрендерю його з 4 ракурсів.\n\nУ .zip можна класти текстури, .bin і .mtl — вони підхопляться.", replyTo(m));
+    return say(env, m.chat.id, "🧊 Надішли файл .glb / .gltf / .obj / .stl або .zip з моделями (до 20 МБ) — я відрендерю його з 4 ракурсів.\n\nУ .zip можна класти текстури, .bin і .mtl — вони підхопляться.\n\n/status — статус рендеру.", replyTo(m));
 
   const doc = m.document;
   if (!doc || !isRenderableUpload(doc.file_name || "")) return; // решту повідомлень у групі ігноруємо
@@ -212,17 +308,27 @@ async function handleModelGroup(m, env, ctx) {
     return say(env, m.chat.id, "⚠️ Browser Rendering не підключено до воркера — рендер недоступний.", replyTo(m));
 
   // Рендер триває довше, ніж Telegram чекає відповіді, тож виконуємо його у фоні
-  const job = renderDocument(m, env).catch((e) => {
-    console.error("render error", e);
-    return say(env, m.chat.id, "⚠️ Помилка рендеру: " + String(e?.message || e).slice(0, 500), replyTo(m));
-  });
+  const id = `${m.chat.id}:${m.message_id}`;
+  const report = { ok: false, error: null, models: 0, rendered: 0, how: "" };
+  const user = m.from?.username ? "@" + m.from.username : [m.from?.first_name, m.from?.last_name].filter(Boolean).join(" ") || String(m.from?.id || "?");
+  // записи в KV робимо по черзі, щоб пізній запис етапу не «воскресив» завершений рендер
+  let kvChain = trackRender(env, id, { file: m.document.file_name || "model", user, started: Date.now(), stage: "підготовка" }).catch(() => {});
+  const onStage = (name) => { kvChain = kvChain.then(() => trackRender(env, id, { stage: name })).catch(() => {}); };
+  const job = kvChain
+    .then(() => renderDocument(m, env, onStage, report))
+    .catch((e) => {
+      console.error("render error", e);
+      report.error = String(e?.message || e);
+      return say(env, m.chat.id, "⚠️ Помилка рендеру: " + report.error.slice(0, 500), replyTo(m));
+    })
+    .finally(() => kvChain.then(() => finishRender(env, id, report)).catch(() => {}));
   // waitUntil дає запас, якщо Telegram перестане чекати; але чекаємо й самі —
   // так у рендеру більше часу, ніж 30 с фонового режиму. Повтори Telegram відсікає update_id.
   if (ctx?.waitUntil) ctx.waitUntil(job);
   await job;
 }
 
-async function renderDocument(m, env) {
+async function renderDocument(m, env, onStage = () => {}, report = {}) {
   const doc = m.document;
   const fileName = doc.file_name || "model";
   // Браузер піднімаємо одразу — паралельно з повідомленням і завантаженням файлу з Telegram
@@ -232,12 +338,16 @@ async function renderDocument(m, env) {
   const progress = await say(env, m.chat.id, `⏳ Рендерю ${fileName}…\nЕтап: підготовка`, replyTo(m));
   const progressId = progress?.ok ? progress.result.message_id : null;
   // Показуємо етап у повідомленні — якщо щось зависне, буде видно, де саме
-  const stage = (name) => progressId && api(env, "editMessageText", {
-    chat_id: m.chat.id, message_id: progressId,
-    text: `⏳ Рендерю ${fileName}…\nЕтап: ${name} (${Math.round((Date.now() - started) / 1000)} с)`
-  });
+  const stage = (name) => {
+    onStage(name);
+    return progressId && api(env, "editMessageText", {
+      chat_id: m.chat.id, message_id: progressId,
+      text: `⏳ Рендерю ${fileName}…\nЕтап: ${name} (${Math.round((Date.now() - started) / 1000)} с)`
+    });
+  };
   const dropProgress = () => progressId && api(env, "deleteMessage", { chat_id: m.chat.id, message_id: progressId });
   const fail = async (text) => {
+    report.error = text.replace(/^⚠️\s*/, "");
     browserPromise.then(releaseBrowser, () => {});
     await dropProgress();
     return say(env, m.chat.id, text, replyTo(m));
@@ -289,14 +399,17 @@ async function renderDocument(m, env) {
 
   let rendered = 0;
   let result;
+  report.models = collected.models.length;
   await stage("очікування браузера");
   const browserReady = browserPromise.then(() => stage("рендер моделі"), () => {});
   try {
     result = await renderUpload(browserPromise, collected.files, collected.models, async (path, res) => {
       if (res.error) {
+        report.error = `${path}: ${res.error}`;
         await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${path}:\n${res.error.slice(0, 500)}`, replyTo(m));
         return;
       }
+      report.how = res.sent ? "браузер → Telegram напряму" : "через воркер";
       if (res.sent) { rendered++; return; }
       await stage("відправка фото");
       const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info), threadOf(m));
@@ -307,6 +420,9 @@ async function renderDocument(m, env) {
     return fail("⚠️ Не вдалося запустити браузер для рендеру (можливо, вичерпано денний ліміт Browser Rendering — 10 хв на безкоштовному тарифі): " + String(e?.message || e).slice(0, 300));
   }
   void browserReady;
+  report.rendered = rendered;
+  report.ok = rendered > 0 && rendered === collected.models.length;
+  if (!report.ok && !report.error && result.skipped.length) report.error = "не встиг: " + result.skipped.join(", ");
   await dropProgress();
   if (result.skipped.length)
     await say(env, m.chat.id, `ℹ️ Не встиг відрендерити (${result.skipped.length}): ${result.skipped.join(", ")}.\nНадішли їх окремими файлами.`, replyTo(m));
@@ -550,6 +666,9 @@ async function onAdminTop(m, env) {
 
   if (/^\/modelstatus(@\w+)?(\s|$)/i.test(text))
     return say(env, m.chat.id, await modelStatusText(env));
+
+  if (isStatusCommand(text))
+    return say(env, m.chat.id, await renderStatusText(env));
 
   if (/^\/stats(@\w+)?(\s|$)/i.test(text)) {
     const users = await getUsersList(env);
