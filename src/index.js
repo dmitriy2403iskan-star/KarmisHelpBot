@@ -14,7 +14,7 @@
 
 import {
   isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES,
-  acquireBrowser, releaseBrowser
+  acquireBrowser, releaseBrowser, normalizePath, extensionOf
 } from "./render3d.js";
 
 var CONFIG = {
@@ -238,17 +238,42 @@ async function renderDocument(m, env) {
   if (!fileInfo.ok || !fileInfo.result?.file_path)
     return fail("⚠️ Не вдалося отримати файл із Telegram: " + (fileInfo.description || "невідома помилка"));
 
-  const download = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${fileInfo.result.file_path}`);
-  if (!download.ok) return fail("⚠️ Не вдалося завантажити файл.");
-  const bytes = new Uint8Array(await download.arrayBuffer());
+  const fileUrl = `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${fileInfo.result.file_path}`;
+  const downloadBytes = async () => {
+    const r = await fetch(fileUrl);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return new Uint8Array(await r.arrayBuffer());
+  };
+
+  // Браузер сам надсилає готову картинку в Telegram
+  const renderOpts = {
+    send: {
+      url: `https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`,
+      probe: `https://api.telegram.org/bot${env.BOT_TOKEN}/getMe`,
+      chat_id: m.chat.id,
+      thread_id: threadOf(m) || null,
+      reply_to: m.message_id
+    }
+  };
 
   let collected;
-  try {
-    collected = collectFiles(fileName, bytes);
-  } catch (e) {
-    return fail("⚠️ Не вдалося розпакувати архів: " + String(e?.message || e));
+  if (extensionOf(fileName) === ".zip") {
+    // архів розпаковує воркер (текстури, .bin, .mtl віддаються браузеру з пам'яті)
+    let bytes;
+    try { bytes = await downloadBytes(); } catch { return fail("⚠️ Не вдалося завантажити файл."); }
+    try {
+      collected = collectFiles(fileName, bytes);
+    } catch (e) {
+      return fail("⚠️ Не вдалося розпакувати архів: " + String(e?.message || e));
+    }
+    if (!collected.models.length) return fail("У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).");
+  } else {
+    // одиночну модель браузер качає з Telegram сам; воркер — лише запасний варіант
+    collected = { files: new Map(), models: [normalizePath(fileName) || "model" + extensionOf(fileName)] };
+    let pending = null;
+    renderOpts.directUrl = fileUrl;
+    renderOpts.lazy = () => (pending ||= downloadBytes());
   }
-  if (!collected.models.length) return fail("У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).");
 
   api(env, "sendChatAction", Object.assign({ chat_id: m.chat.id, action: "upload_photo" }, threadOf(m) ? { message_thread_id: threadOf(m) } : {}));
 
@@ -260,10 +285,11 @@ async function renderDocument(m, env) {
         await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${path}:\n${res.error.slice(0, 500)}`, replyTo(m));
         return;
       }
+      if (res.sent) { rendered++; return; }
       const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info), threadOf(m));
       if (sent?.ok) rendered++;
       else await say(env, m.chat.id, `⚠️ Рендер ${path} готовий, але Telegram не прийняв фото: ${sent?.description || "?"}`, replyTo(m));
-    });
+    }, renderOpts);
   } catch (e) {
     return fail("⚠️ Не вдалося запустити браузер для рендеру (можливо, вичерпано ліміт Browser Rendering): " + String(e?.message || e).slice(0, 300));
   }

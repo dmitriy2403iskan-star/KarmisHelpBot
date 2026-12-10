@@ -46,7 +46,7 @@ export function isRenderableUpload(name) {
   return extensionOf(name) === ".zip" || isModelFile(name);
 }
 
-function normalizePath(p) {
+export function normalizePath(p) {
   const out = [];
   for (const part of String(p).replace(/\\/g, "/").split("/")) {
     if (!part || part === ".") continue;
@@ -71,25 +71,25 @@ export function collectFiles(fileName, bytes) {
   return { files, models };
 }
 
-export function viewerHtml(modelPath, mtlPath) {
+export function viewerHtml(modelPath, mtlPath, opts = {}) {
   const ext = extensionOf(modelPath);
   const url = VIRTUAL_HOST + modelPath.split("/").map(encodeURIComponent).join("/");
   const mtlUrl = mtlPath ? VIRTUAL_HOST + mtlPath.split("/").map(encodeURIComponent).join("/") : null;
   const cdn = `https://cdn.jsdelivr.net/npm/three@${THREE_VERSION}`;
   return `<!doctype html><html><head><meta charset="utf-8">
-<style>
-  html,body{margin:0;background:#151c23;font:600 15px system-ui,sans-serif;color:#cfd8df}
-  .lbl{position:absolute;padding:4px 8px;background:rgba(0,0,0,.45);border-radius:6px}
-</style></head><body>
-<div class="lbl" style="left:8px;top:8px">Перспектива</div>
-<div class="lbl" style="left:${WIDTH / 2 + 8}px;top:8px">Спереду</div>
-<div class="lbl" style="left:8px;top:${HEIGHT / 2 + 8}px">Збоку</div>
-<div class="lbl" style="left:${WIDTH / 2 + 8}px;top:${HEIGHT / 2 + 8}px">Згори</div>
+<style>html,body{margin:0;background:#151c23}</style></head><body>
 <script type="importmap">{ "imports": { "three": "${cdn}/build/three.module.js", "three/addons/": "${cdn}/examples/jsm/" } }</script>
 <script type="module">
   window.__RENDER_DONE__ = false;
   window.__RENDER_FAILED__ = null;
   window.__RENDER_INFO__ = null;
+  window.__SENT__ = false;
+  window.__SEND_ERR__ = null;
+  window.__JPEG__ = null;
+  window.__DIRECT_DL__ = false;
+  const DIRECT_URL = ${JSON.stringify(opts.directUrl || null)};
+  const SEND = ${JSON.stringify(opts.send || null)};
+  const captionFor = ${captionFor.toString()};
   const fail = (e) => { window.__RENDER_FAILED__ = String((e && (e.message || e.type)) || e); };
   window.addEventListener("error", (e) => fail(e.message || e));
   window.addEventListener("unhandledrejection", (e) => fail(e.reason));
@@ -118,7 +118,17 @@ export function viewerHtml(modelPath, mtlPath) {
     const key = new THREE.DirectionalLight(0xffffff, 2.0); key.position.set(3, 5, 4); scene.add(key);
     const fill = new THREE.DirectionalLight(0xffffff, 0.8); fill.position.set(-4, 2, -3); scene.add(fill);
 
-    const MODEL_URL = ${JSON.stringify(url)};
+    let MODEL_URL = ${JSON.stringify(url)};
+    // Браузер сам качає модель із Telegram — без проганяння файлу через воркер.
+    // Якщо не вийде (мережа/CORS) — модель віддасть воркер через віртуальну адресу.
+    if (DIRECT_URL) {
+      try {
+        const r = await fetch(DIRECT_URL);
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        MODEL_URL = URL.createObjectURL(await r.blob());
+        window.__DIRECT_DL__ = true;
+      } catch (e) {}
+    }
     const MTL_URL = ${JSON.stringify(mtlUrl)};
     const defaultMat = () => new THREE.MeshStandardMaterial({ color: 0x9aa7b0, metalness: 0.1, roughness: 0.75 });
 
@@ -201,10 +211,57 @@ export function viewerHtml(modelPath, mtlPath) {
     renderer.setScissor(W / 2 - 1, 0, 2, H); renderer.clear();
     renderer.setScissor(0, H / 2 - 1, W, 2); renderer.clear();
 
-    window.__RENDER_INFO__ = {
+    const info = {
       tris: Math.round(tris), verts, meshes, materials: mats.size, textures: texs.size,
       size: [size.x, size.y, size.z]
     };
+    window.__RENDER_INFO__ = info;
+
+    // Збираємо JPEG прямо в браузері (з підписами ракурсів) — без скріншота сторінки
+    const out = document.createElement("canvas");
+    out.width = W; out.height = H;
+    const c2 = out.getContext("2d");
+    c2.drawImage(renderer.domElement, 0, 0);
+    c2.font = "600 15px system-ui, sans-serif";
+    c2.textBaseline = "middle";
+    for (const [t, x, y] of [["Перспектива", 8, 8], ["Спереду", W / 2 + 8, 8], ["Збоку", 8, H / 2 + 8], ["Згори", W / 2 + 8, H / 2 + 8]]) {
+      const w = c2.measureText(t).width + 16;
+      c2.fillStyle = "rgba(0,0,0,.45)";
+      c2.beginPath(); c2.roundRect(x, y, w, 26, 6); c2.fill();
+      c2.fillStyle = "#cfd8df";
+      c2.fillText(t, x + 8, y + 13);
+    }
+    const blob = await new Promise((res) => out.toBlob(res, "image/jpeg", 0.88));
+
+    // Браузер сам відправляє картинку в Telegram; якщо не вийде — віддає її воркеру
+    // Шлемо з браузера лише якщо Telegram точно віддає браузеру відповіді (CORS),
+    // інакше фото могло б піти, а ми б цього не побачили — і воркер надіслав би дубль.
+    let canSend = false;
+    if (SEND) {
+      if (window.__DIRECT_DL__) canSend = true;
+      else {
+        try { const pr = await fetch(SEND.probe); canSend = (await pr.json()).ok === true; } catch (e) {}
+      }
+    }
+    if (SEND && canSend) {
+      try {
+        const fd = new FormData();
+        fd.set("chat_id", String(SEND.chat_id));
+        if (SEND.thread_id) fd.set("message_thread_id", String(SEND.thread_id));
+        if (SEND.reply_to) { fd.set("reply_to_message_id", String(SEND.reply_to)); fd.set("allow_sending_without_reply", "true"); }
+        fd.set("caption", captionFor(SEND.name, info).slice(0, 1000));
+        fd.set("photo", blob, "model.jpg");
+        const r = await fetch(SEND.url, { method: "POST", body: fd });
+        const j = await r.json();
+        if (j.ok) window.__SENT__ = true; else window.__SEND_ERR__ = j.description || "error";
+      } catch (e) { window.__SEND_ERR__ = String(e && e.message || e); }
+    }
+    if (!window.__SENT__) {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+      window.__JPEG__ = btoa(bin);
+    }
     window.__RENDER_DONE__ = true;
   } catch (e) {
     fail(e);
@@ -212,7 +269,7 @@ export function viewerHtml(modelPath, mtlPath) {
 </script></body></html>`;
 }
 
-async function renderOne(browser, files, modelPath, deadline) {
+async function renderOne(browser, files, modelPath, deadline, opts = {}) {
   const page = await browser.newPage();
   let mtlPath = null;
   if (extensionOf(modelPath) === ".obj") {
@@ -221,7 +278,8 @@ async function renderOne(browser, files, modelPath, deadline) {
       || [...files.keys()].find((k) => extensionOf(k) === ".mtl") || null;
   }
   const viewerUrl = VIRTUAL_HOST + "__viewer__.html";
-  const html = viewerHtml(modelPath, mtlPath);
+  const send = opts.send ? Object.assign({}, opts.send, { name: modelPath }) : null;
+  const html = viewerHtml(modelPath, mtlPath, { directUrl: opts.directUrl, send });
   try {
     await page.setViewport({ width: WIDTH, height: HEIGHT });
     await page.setRequestInterception(true);
@@ -232,6 +290,13 @@ async function renderOne(browser, files, modelPath, deadline) {
       let path;
       try { path = normalizePath(decodeURIComponent(new URL(u).pathname)); } catch { path = ""; }
       let data = files.get(path);
+      if (!data && path === modelPath && opts.lazy) {
+        // запасний шлях: браузер не зміг сам завантажити файл — качає воркер
+        return opts.lazy().then(
+          (bytes) => { files.set(path, bytes); return req.respond({ status: 200, contentType: MIME[extensionOf(path)] || "application/octet-stream", body: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) }); },
+          () => req.respond({ status: 502, contentType: "text/plain", body: "download failed" })
+        );
+      }
       if (!data) {
         // запасний варіант: шукаємо файл за назвою (часто в .gltf/.mtl неправильні шляхи до текстур)
         const base = path.split("/").pop().toLowerCase();
@@ -251,30 +316,31 @@ async function renderOne(browser, files, modelPath, deadline) {
     await page.waitForFunction("window.__RENDER_DONE__ === true || window.__RENDER_FAILED__ !== null", { timeout: Math.min(left, 20000) });
     const failed = await page.evaluate(() => window.__RENDER_FAILED__);
     if (failed) throw new Error(failed);
-    const info = await page.evaluate(() => window.__RENDER_INFO__);
-    // JPEG стискається і відправляється в Telegram помітно швидше за PNG
-    const png = await page.screenshot({ type: "jpeg", quality: 88 });
-    return { png, info };
+    const r = await page.evaluate(() => ({
+      info: window.__RENDER_INFO__, sent: window.__SENT__, sendErr: window.__SEND_ERR__,
+      jpeg: window.__JPEG__, direct: window.__DIRECT_DL__
+    }));
+    let png = null;
+    if (!r.sent && r.jpeg) {
+      const bin = atob(r.jpeg);
+      png = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) png[i] = bin.charCodeAt(i);
+    }
+    return { png, info: r.info, sent: r.sent, sendErr: r.sendErr, direct: r.direct };
   } finally {
     await page.close().catch(() => {});
   }
 }
 
-function fmtNum(n) {
-  return Number(n).toLocaleString("uk-UA");
-}
-
-function fmtSize(v) {
-  const f = (x) => (Math.abs(x) >= 100 ? x.toFixed(0) : Math.abs(x) >= 1 ? x.toFixed(2) : x.toPrecision(2));
-  return v.map(f).join(" × ");
-}
-
+// Самодостатня функція: її текст вставляється й у сторінку браузера
 export function captionFor(path, info) {
-  if (!info) return `🧊 ${path}`;
-  return `🧊 ${path}\n` +
-    `△ Трикутників: ${fmtNum(info.tris)} · Вершин: ${fmtNum(info.verts)}\n` +
-    `▦ Мешів: ${info.meshes} · Матеріалів: ${info.materials} · Текстур: ${info.textures}\n` +
-    `📐 Розмір (X × Y × Z): ${fmtSize(info.size)} од.`;
+  if (!info) return "🧊 " + path;
+  const num = (n) => Number(n).toLocaleString("uk-UA");
+  const f = (x) => (Math.abs(x) >= 100 ? x.toFixed(0) : Math.abs(x) >= 1 ? x.toFixed(2) : x.toPrecision(2));
+  return "🧊 " + path + "\n" +
+    "△ Трикутників: " + num(info.tris) + " · Вершин: " + num(info.verts) + "\n" +
+    "▦ Мешів: " + info.meshes + " · Матеріалів: " + info.materials + " · Текстур: " + info.textures + "\n" +
+    "📐 Розмір (X × Y × Z): " + info.size.map(f).join(" × ") + " од.";
 }
 
 // Підключаємося до вже запущеної («теплої») браузерної сесії, якщо вона є —
@@ -298,7 +364,7 @@ export async function releaseBrowser(browser) {
 }
 
 // onResult(path, {png, info} | {error}) викликається для кожної моделі
-export async function renderUpload(browserPromise, files, models, onResult) {
+export async function renderUpload(browserPromise, files, models, onResult, opts = {}) {
   const deadline = Date.now() + TIME_BUDGET_MS;
   const list = models.slice(0, MAX_MODELS_PER_UPLOAD);
   const skipped = models.slice(MAX_MODELS_PER_UPLOAD);
@@ -311,7 +377,7 @@ export async function renderUpload(browserPromise, files, models, onResult) {
         const path = list[next++];
         if (Date.now() > deadline - 4000) { notDone.push(path); continue; }
         let res;
-        try { res = await renderOne(browser, files, path, deadline); }
+        try { res = await renderOne(browser, files, path, deadline, opts); }
         catch (e) { res = { error: String(e?.message || e) }; }
         await onResult(path, res);
       }
