@@ -9,10 +9,12 @@
 // ВИМОГИ ДЛЯ ДЕПЛОЮ (не працює через Quick Edit у дашборді!):
 //   - залежності: @cloudflare/puppeteer, fflate (див. package.json)
 //   - біндинг Browser Rendering (див. wrangler.toml, [browser])
-//   - деплой лише через `wrangler deploy` (CLI / Claude Code / Cowork)
+//   - деплой: Cloudflare Workers Builds автоматично після push у main
+//   - сам рендер — у src/render3d.js
 
-import puppeteer from "@cloudflare/puppeteer";
-import { unzipSync } from "fflate";
+import {
+  isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES
+} from "./render3d.js";
 
 var CONFIG = {
   welcome: "Привіт! 👋 Це офіційний бот No Longer Watching.\n\nГра ще в розробці, релізу поки не було. Обери потрібний розділ нижче.",
@@ -33,6 +35,10 @@ var CONFIG = {
     "• /promostats — хто і коли отримав код.\n" +
     "• /resetpromo — обнулити лічильник і почати роздачу заново.\n" +
     "• /setpromocodes КОД1, КОД2, КОД3 — змінити коди без передеплою.\n\n" +
+    "3D-рендер:\n" +
+    "• /setmodelgroup — надіслати В ГРУПІ, щоб зробити її групою рендеру.\n" +
+    "• /modelstatus — перевірити, чи все налаштовано.\n" +
+    "• /chatid — показати ID групи.\n\n" +
     "Загальне:\n" +
     "• /stats — користувачі, бани, прогрес промо.\n" +
     "• /broadcast текст — розіслати всім, хто писав боту.\n" +
@@ -46,10 +52,8 @@ var TTL = 60 * 60 * 24 * 30;
 var PROMO_DEFAULT_CODES = ["#NLW", "#Maksym", "#Dokota"];
 
 // ===== Рендер 3D-моделей: дозволена група =====
+// Значення за замовчуванням; власник може змінити командою /setmodelgroup прямо в потрібній групі.
 var MODEL_GROUP_ID = "-1005618086920";
-var MODEL_EXTENSIONS = [".glb", ".gltf", ".obj", ".stl"];
-var MAX_MODEL_FILE_BYTES = 40 * 1024 * 1024; // 40 MB на один файл моделі
-var MAX_MODELS_PER_UPLOAD = 8; // запобіжник від величезних зіпів
 
 var api = (env, method, body) =>
   fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
@@ -96,16 +100,15 @@ var keyboard = () => ({
   }
 });
 
-async function handle(update, env) {
+async function handle(update, env, ctx) {
   if (update.callback_query) return onCallback(update.callback_query, env);
   const m = update.message;
   if (!m || !m.chat) return;
 
-  // Групу з рендером 3D обробляємо окремо, незалежно від типу чату
-  if (String(m.chat.id) === MODEL_GROUP_ID) {
-    const handled = await maybeHandleModelUpload(m, env);
-    if (handled) return;
-    // якщо в цій групі немає файлу моделі — ігноруємо решту (не плутаємо з support-потоком)
+  if (m.chat.type === "group" || m.chat.type === "supergroup") {
+    if (await maybeHandleGroupSetup(m, env)) return;
+    // Групу з рендером 3D обробляємо окремо; в інших групах бот мовчить
+    if (String(m.chat.id) === (await getModelGroupId(env))) return handleModelGroup(m, env, ctx);
     return;
   }
 
@@ -124,190 +127,117 @@ async function handle(update, env) {
 }
 
 // ===== 3D-рендер =====
-
-function extensionOf(name) {
-  const idx = String(name || "").lastIndexOf(".");
-  return idx === -1 ? "" : String(name).slice(idx).toLowerCase();
+async function getModelGroupId(env) {
+  return (await env.SUPPORT_KV.get("model:group")) || MODEL_GROUP_ID;
 }
 
-function isModelFile(name) {
-  return MODEL_EXTENSIONS.includes(extensionOf(name));
+function isOwner(m) {
+  return String(m?.from?.id) === ADMIN_CHAT_ID;
 }
 
-function dataUrlFor(ext, bytes) {
-  const mime = { ".glb": "model/gltf-binary", ".gltf": "model/gltf+json", ".obj": "text/plain", ".stl": "model/stl" }[ext] || "application/octet-stream";
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return `data:${mime};base64,${btoa(binary)}`;
+function replyTo(m) {
+  return { reply_to_message_id: m.message_id, allow_sending_without_reply: true };
 }
 
-function viewerHtml(ext, dataUrl) {
-  const loaderScript = {
-    ".glb": `
-      const loader = new GLTFLoader();
-      loader.load(MODEL_URL, (gltf) => onLoaded(gltf.scene));`,
-    ".gltf": `
-      const loader = new GLTFLoader();
-      loader.load(MODEL_URL, (gltf) => onLoaded(gltf.scene));`,
-    ".obj": `
-      const loader = new OBJLoader();
-      loader.load(MODEL_URL, (obj) => onLoaded(obj));`,
-    ".stl": `
-      const loader = new STLLoader();
-      loader.load(MODEL_URL, (geometry) => {
-        const material = new THREE.MeshStandardMaterial({ color: 0x9aa7b0, metalness: 0.1, roughness: 0.8 });
-        onLoaded(new THREE.Mesh(geometry, material));
-      });`
-  }[ext];
-
-  return `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0">
-<script type="importmap">
-  { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }
-</script>
-<script type="module">
-  import * as THREE from "three";
-  import { GLTFLoader } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js";
-  import { OBJLoader } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/OBJLoader.js";
-  import { STLLoader } from "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/STLLoader.js";
-  window.__RENDER_DONE__ = false;
-  window.__RENDER_FAILED__ = null;
-  const MODEL_URL = ${JSON.stringify(dataUrl)};
-  const WIDTH = 900, HEIGHT = 700;
-  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-  renderer.setSize(WIDTH, HEIGHT);
-  renderer.setClearColor(0x1b2630, 1);
-  document.body.appendChild(renderer.domElement);
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(45, WIDTH / HEIGHT, 0.01, 10000);
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.2));
-  const dir = new THREE.DirectionalLight(0xffffff, 1.0);
-  dir.position.set(3, 5, 4);
-  scene.add(dir);
-
-  function onLoaded(object) {
-    try {
-      scene.add(object);
-      const box = new THREE.Box3().setFromObject(object);
-      const size = box.getSize(new THREE.Vector3());
-      const center = box.getCenter(new THREE.Vector3());
-      const maxDim = Math.max(size.x, size.y, size.z) || 1;
-      object.position.sub(center);
-      const dist = maxDim * 1.8;
-      camera.position.set(dist, dist * 0.7, dist);
-      camera.lookAt(0, 0, 0);
-      renderer.render(scene, camera);
-      window.__RENDER_DONE__ = true;
-    } catch (e) {
-      window.__RENDER_FAILED__ = String(e && e.message || e);
-    }
-  }
-
-  try {
-    ${loaderScript}
-  } catch (e) {
-    window.__RENDER_FAILED__ = String(e && e.message || e);
-  }
-  setTimeout(() => { if (!window.__RENDER_DONE__ && !window.__RENDER_FAILED__) window.__RENDER_FAILED__ = "timeout"; }, 15000);
-</script>
-</body></html>`;
-}
-
-async function renderModelToPng(browser, ext, bytes) {
-  const page = await browser.newPage();
-  try {
-    await page.setViewport({ width: 900, height: 700 });
-    const dataUrl = dataUrlFor(ext, bytes);
-    await page.setContent(viewerHtml(ext, dataUrl), { waitUntil: "load" });
-    await page.waitForFunction(
-      "window.__RENDER_DONE__ === true || window.__RENDER_FAILED__ !== null",
-      { timeout: 20000 }
-    );
-    const failed = await page.evaluate(() => window.__RENDER_FAILED__);
-    if (failed) throw new Error("Render failed: " + failed);
-    const screenshot = await page.screenshot({ type: "png" });
-    return screenshot;
-  } finally {
-    await page.close();
-  }
-}
-
-function collectModelEntries(fileName, bytes) {
-  const ext = extensionOf(fileName);
-  if (ext === ".zip") {
-    const unzipped = unzipSync(bytes);
-    const entries = [];
-    for (const [name, data] of Object.entries(unzipped)) {
-      if (isModelFile(name)) entries.push({ name, bytes: data });
-      if (entries.length >= MAX_MODELS_PER_UPLOAD) break;
-    }
-    return entries;
-  }
-  if (isModelFile(fileName)) return [{ name: fileName, bytes }];
-  return [];
-}
-
-async function maybeHandleModelUpload(m, env) {
-  const doc = m.document;
-  if (!doc) return false;
-
-  const fileName = doc.file_name || "file";
-  const isZip = extensionOf(fileName) === ".zip";
-  if (!isZip && !isModelFile(fileName)) return false; // не наш файл — не чіпаємо
-
-  if ((doc.file_size || 0) > MAX_MODEL_FILE_BYTES) {
-    await say(env, m.chat.id, "⚠️ Файл завеликий для рендеру (ліміт ~40 МБ).", { reply_to_message_id: m.message_id });
+// Команди, які працюють у будь-якій групі (лише від власника) — щоб налаштувати рендер-групу
+async function maybeHandleGroupSetup(m, env) {
+  const text = (m.text || "").trim();
+  if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus)(@\w+)?(\s|$)/i.test(text)) return false;
+  if (/^\/chatid/i.test(text)) {
+    await say(env, m.chat.id, `ID цього чату: ${m.chat.id}`, replyTo(m));
     return true;
   }
+  if (/^\/setmodelgroup/i.test(text)) {
+    await env.SUPPORT_KV.put("model:group", String(m.chat.id));
+    await say(env, m.chat.id, `✅ Ця група тепер — група рендеру 3D-моделей (ID ${m.chat.id}).\nНадсилай сюди .glb / .gltf / .obj / .stl або .zip з ними (до 20 МБ).`, replyTo(m));
+    return true;
+  }
+  return false;
+}
+
+async function modelStatusText(env, chat) {
+  const group = await getModelGroupId(env);
+  const me = await api(env, "getMe", {});
+  let member = null;
+  if (me?.ok) member = await api(env, "getChatMember", { chat_id: group, user_id: me.result.id });
+  const privacy = me?.ok ? (me.result.can_read_all_group_messages ? "вимкнено ✅" : "увімкнено ⚠️") : "?";
+  const status = member?.ok ? member.result.status : `недоступна (${member?.description || "бот не в групі?"})`;
+  return "⚙️ 3D-рендер\n\n" +
+    `Група рендеру: ${group}${chat && String(chat) === group ? " (це ця група)" : ""}\n` +
+    `Бот у групі: ${status}\n` +
+    `Privacy mode бота: ${privacy}\n` +
+    `Browser Rendering: ${env.BROWSER ? "підключено ✅" : "НЕ підключено ❌"}\n\n` +
+    "Щоб бот бачив файли в групі, зроби його адміністратором групи або вимкни privacy mode у @BotFather (/setprivacy → Disable).";
+}
+
+async function handleModelGroup(m, env, ctx) {
+  const text = (m.text || "").trim();
+  if (/^\/modelstatus(@\w+)?(\s|$)/i.test(text)) return say(env, m.chat.id, await modelStatusText(env, m.chat.id), replyTo(m));
+  if (/^\/(help|start)(@\w+)?(\s|$)/i.test(text))
+    return say(env, m.chat.id, "🧊 Надішли файл .glb / .gltf / .obj / .stl або .zip з моделями (до 20 МБ) — я відрендерю його з 4 ракурсів.\n\nУ .zip можна класти текстури, .bin і .mtl — вони підхопляться.", replyTo(m));
+
+  const doc = m.document;
+  if (!doc || !isRenderableUpload(doc.file_name || "")) return; // решту повідомлень у групі ігноруємо
+
+  if ((doc.file_size || 0) > MAX_TELEGRAM_FILE_BYTES)
+    return say(env, m.chat.id, "⚠️ Файл більший за 20 МБ — Telegram не дає ботам завантажувати такі файли. Стисни модель або розбий архів.", replyTo(m));
+
+  if (!env.BROWSER)
+    return say(env, m.chat.id, "⚠️ Browser Rendering не підключено до воркера — рендер недоступний.", replyTo(m));
+
+  // Рендер триває довше, ніж Telegram чекає відповіді, тож виконуємо його у фоні
+  const job = renderDocument(m, env).catch((e) => {
+    console.error("render error", e);
+    return say(env, m.chat.id, "⚠️ Помилка рендеру: " + String(e?.message || e).slice(0, 500), replyTo(m));
+  });
+  if (ctx?.waitUntil) ctx.waitUntil(job); else await job;
+}
+
+async function renderDocument(m, env) {
+  const doc = m.document;
+  const fileName = doc.file_name || "model";
+  const progress = await say(env, m.chat.id, `⏳ Рендерю ${fileName}…`, replyTo(m));
+  const progressId = progress?.ok ? progress.result.message_id : null;
+  const dropProgress = () => progressId && api(env, "deleteMessage", { chat_id: m.chat.id, message_id: progressId });
+  const fail = async (text) => { await dropProgress(); return say(env, m.chat.id, text, replyTo(m)); };
 
   const fileInfo = await api(env, "getFile", { file_id: doc.file_id });
-  if (!fileInfo.ok || !fileInfo.result?.file_path) {
-    await say(env, m.chat.id, "⚠️ Не вдалося отримати файл із Telegram.", { reply_to_message_id: m.message_id });
-    return true;
-  }
+  if (!fileInfo.ok || !fileInfo.result?.file_path)
+    return fail("⚠️ Не вдалося отримати файл із Telegram: " + (fileInfo.description || "невідома помилка"));
 
   const download = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${fileInfo.result.file_path}`);
-  if (!download.ok) {
-    await say(env, m.chat.id, "⚠️ Не вдалося завантажити файл.", { reply_to_message_id: m.message_id });
-    return true;
-  }
+  if (!download.ok) return fail("⚠️ Не вдалося завантажити файл.");
   const bytes = new Uint8Array(await download.arrayBuffer());
 
-  let entries;
+  let collected;
   try {
-    entries = collectModelEntries(fileName, bytes);
+    collected = collectFiles(fileName, bytes);
   } catch (e) {
-    await say(env, m.chat.id, "⚠️ Не вдалося розпакувати архів: " + String(e?.message || e), { reply_to_message_id: m.message_id });
-    return true;
+    return fail("⚠️ Не вдалося розпакувати архів: " + String(e?.message || e));
   }
+  if (!collected.models.length) return fail("У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).");
 
-  if (!entries.length) {
-    await say(env, m.chat.id, "У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).", { reply_to_message_id: m.message_id });
-    return true;
-  }
+  await api(env, "sendChatAction", { chat_id: m.chat.id, action: "upload_photo" });
 
-  if (!env.BROWSER) {
-    await say(env, m.chat.id, "⚠️ Browser Rendering не підключено в цьому воркері — рендер недоступний.", { reply_to_message_id: m.message_id });
-    return true;
-  }
-
-  const browser = await puppeteer.launch(env.BROWSER);
+  let rendered = 0;
+  let result;
   try {
-    for (const entry of entries) {
-      const ext = extensionOf(entry.name);
-      try {
-        const png = await renderModelToPng(browser, ext, entry.bytes);
-        await sendPhotoBuffer(env, m.chat.id, m.message_id, png, `🧊 ${entry.name}`);
-      } catch (e) {
-        await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${entry.name}: ${String(e?.message || e)}`, { reply_to_message_id: m.message_id });
+    result = await renderUpload(env, collected.files, collected.models, async (path, res) => {
+      if (res.error) {
+        await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${path}:\n${res.error.slice(0, 500)}`, replyTo(m));
+        return;
       }
-    }
-  } finally {
-    await browser.close();
+      const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info));
+      if (sent?.ok) rendered++;
+      else await say(env, m.chat.id, `⚠️ Рендер ${path} готовий, але Telegram не прийняв фото: ${sent?.description || "?"}`, replyTo(m));
+    });
+  } catch (e) {
+    return fail("⚠️ Не вдалося запустити браузер для рендеру (можливо, вичерпано ліміт Browser Rendering): " + String(e?.message || e).slice(0, 300));
   }
-  return true;
+  await dropProgress();
+  if (result.skipped.length)
+    await say(env, m.chat.id, `ℹ️ Не встиг відрендерити (${result.skipped.length}): ${result.skipped.join(", ")}.\nНадішли їх окремими файлами.`, replyTo(m));
+  return rendered;
 }
 
 // ===== Промо-код =====
@@ -545,6 +475,9 @@ async function onAdminTop(m, env) {
   if (/^\/(start|help)(@\w+)?(\s|$)/i.test(text))
     return say(env, m.chat.id, CONFIG.adminHelp);
 
+  if (/^\/modelstatus(@\w+)?(\s|$)/i.test(text))
+    return say(env, m.chat.id, await modelStatusText(env));
+
   if (/^\/stats(@\w+)?(\s|$)/i.test(text)) {
     const users = await getUsersList(env);
     const banned = await env.SUPPORT_KV.list({ prefix: "ban:" });
@@ -665,7 +598,7 @@ async function onAdmin(m, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "GET")
       return new Response("No Longer Watching Support Bot: OK");
@@ -675,7 +608,13 @@ export default {
       return new Response("forbidden", { status: 403 });
     let update;
     try { update = await request.json(); } catch { return new Response("bad request", { status: 400 }); }
-    try { await handle(update, env); } catch (e) { console.error("handler error", e); }
+    // Telegram повторює доставку, якщо не дочекався відповіді — не обробляємо одне оновлення двічі
+    if (update.update_id != null) {
+      const key = "upd:" + update.update_id;
+      if (await env.SUPPORT_KV.get(key)) return new Response("ok");
+      await env.SUPPORT_KV.put(key, "1", { expirationTtl: 600 });
+    }
+    try { await handle(update, env, ctx); } catch (e) { console.error("handler error", e); }
     return new Response("ok");
   }
 };
