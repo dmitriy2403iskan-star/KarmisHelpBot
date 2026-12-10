@@ -36,7 +36,7 @@ var CONFIG = {
     "• /resetpromo — обнулити лічильник і почати роздачу заново.\n" +
     "• /setpromocodes КОД1, КОД2, КОД3 — змінити коди без передеплою.\n\n" +
     "3D-рендер:\n" +
-    "• /setmodelgroup — надіслати В ГРУПІ, щоб зробити її групою рендеру.\n" +
+    "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
     "• /modelstatus — перевірити, чи все налаштовано.\n" +
     "• /chatid — показати ID групи.\n\n" +
     "Загальне:\n" +
@@ -65,9 +65,10 @@ var api = (env, method, body) =>
 var say = (env, chat_id, text, extra) =>
   api(env, "sendMessage", Object.assign({ chat_id, text }, extra || {}));
 
-async function sendPhotoBuffer(env, chatId, replyToMessageId, bytes, caption) {
+async function sendPhotoBuffer(env, chatId, replyToMessageId, bytes, caption, threadId) {
   const form = new FormData();
   form.set("chat_id", String(chatId));
+  if (threadId) form.set("message_thread_id", String(threadId));
   if (replyToMessageId) form.set("reply_to_message_id", String(replyToMessageId));
   if (caption) form.set("caption", caption.slice(0, 1000));
   form.set("photo", new Blob([bytes], { type: "image/png" }), "model.png");
@@ -108,7 +109,11 @@ async function handle(update, env, ctx) {
   if (m.chat.type === "group" || m.chat.type === "supergroup") {
     if (await maybeHandleGroupSetup(m, env)) return;
     // Групу з рендером 3D обробляємо окремо; в інших групах бот мовчить
-    if (String(m.chat.id) === (await getModelGroupId(env))) return handleModelGroup(m, env, ctx);
+    if (String(m.chat.id) === (await getModelGroupId(env))) {
+      const thread = await getModelThreadId(env);
+      if (thread && threadOf(m) !== thread) return; // інші гілки форуму ігноруємо
+      return handleModelGroup(m, env, ctx);
+    }
     return;
   }
 
@@ -136,7 +141,18 @@ function isOwner(m) {
 }
 
 function replyTo(m) {
-  return { reply_to_message_id: m.message_id, allow_sending_without_reply: true };
+  const extra = { reply_to_message_id: m.message_id, allow_sending_without_reply: true };
+  if (m.is_topic_message && m.message_thread_id) extra.message_thread_id = m.message_thread_id;
+  return extra;
+}
+
+// Гілка (topic) форуму, у якій працює рендер. Порожньо = уся група.
+async function getModelThreadId(env) {
+  return (await env.SUPPORT_KV.get("model:thread")) || "";
+}
+
+function threadOf(m) {
+  return m.is_topic_message && m.message_thread_id ? String(m.message_thread_id) : "";
 }
 
 // Команди, які працюють у будь-якій групі (лише від власника) — щоб налаштувати рендер-групу
@@ -149,7 +165,14 @@ async function maybeHandleGroupSetup(m, env) {
   }
   if (/^\/setmodelgroup/i.test(text)) {
     await env.SUPPORT_KV.put("model:group", String(m.chat.id));
-    await say(env, m.chat.id, `✅ Ця група тепер — група рендеру 3D-моделей (ID ${m.chat.id}).\nНадсилай сюди .glb / .gltf / .obj / .stl або .zip з ними (до 20 МБ).`, replyTo(m));
+    const thread = threadOf(m);
+    if (thread) await env.SUPPORT_KV.put("model:thread", thread);
+    else await env.SUPPORT_KV.delete("model:thread");
+    await say(env, m.chat.id,
+      (thread
+        ? `✅ Рендер 3D-моделей увімкнено лише в цій гілці (група ${m.chat.id}, гілка ${thread}). В інших гілках бот мовчить.`
+        : `✅ Ця група тепер — група рендеру 3D-моделей (ID ${m.chat.id}).`) +
+      "\nНадсилай сюди .glb / .gltf / .obj / .stl або .zip з ними (до 20 МБ).", replyTo(m));
     return true;
   }
   return false;
@@ -157,6 +180,7 @@ async function maybeHandleGroupSetup(m, env) {
 
 async function modelStatusText(env, chat) {
   const group = await getModelGroupId(env);
+  const thread = await getModelThreadId(env);
   const me = await api(env, "getMe", {});
   let member = null;
   if (me?.ok) member = await api(env, "getChatMember", { chat_id: group, user_id: me.result.id });
@@ -164,6 +188,7 @@ async function modelStatusText(env, chat) {
   const status = member?.ok ? member.result.status : `недоступна (${member?.description || "бот не в групі?"})`;
   return "⚙️ 3D-рендер\n\n" +
     `Група рендеру: ${group}${chat && String(chat) === group ? " (це ця група)" : ""}\n` +
+    `Гілка: ${thread || "уся група"}\n` +
     `Бот у групі: ${status}\n` +
     `Privacy mode бота: ${privacy}\n` +
     `Browser Rendering: ${env.BROWSER ? "підключено ✅" : "НЕ підключено ❌"}\n\n` +
@@ -227,7 +252,7 @@ async function renderDocument(m, env) {
         await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${path}:\n${res.error.slice(0, 500)}`, replyTo(m));
         return;
       }
-      const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info));
+      const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info), threadOf(m));
       if (sent?.ok) rendered++;
       else await say(env, m.chat.id, `⚠️ Рендер ${path} готовий, але Telegram не прийняв фото: ${sent?.description || "?"}`, replyTo(m));
     });
