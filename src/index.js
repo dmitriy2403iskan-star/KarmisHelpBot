@@ -16,6 +16,7 @@ import {
   isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES,
   acquireBrowser, releaseBrowser, normalizePath, extensionOf, withTimeout, browserStats
 } from "./render3d.js";
+import { softRender, NeedBrowserError } from "./softrender.js";
 
 var CONFIG = {
   welcome: "Привіт! 👋 Це офіційний бот No Longer Watching.\n\nГра ще в розробці, релізу поки не було. Обери потрібний розділ нижче.",
@@ -270,12 +271,12 @@ async function renderStatusText(env) {
       (j.error ? `\n   ↳ ${String(j.error).slice(0, 200)}` : ""));
   }
 
-  lines.push("", "🌐 Браузер Cloudflare:");
+  lines.push("", "🌐 Браузер Cloudflare (лише запасний варіант — основний рендер іде у воркері):");
   if (!bs) lines.push("• Browser Rendering не підключено ❌");
   else {
     if (bs.usedTodayMs != null) {
       const usedMin = bs.usedTodayMs / 60000;
-      lines.push(`• Використано сьогодні (UTC): ${usedMin.toFixed(1)} хв із 10 хв безкоштовних` + (usedMin >= 10 ? " ⚠️ ліміт вичерпано" : "") + ` — сесій: ${bs.sessionsToday}`);
+      lines.push(`• Браузер використано сьогодні (UTC): ${usedMin.toFixed(1)} хв, сесій: ${bs.sessionsToday} (Workers Paid: 10 год/міс включено)`);
     }
     if (bs.active) lines.push(`• Відкритих сесій: ${bs.active.length}` + (bs.active.length ? ` (зайнятих: ${bs.active.filter((x) => x.connectionId).length})` : ""));
     if (bs.limits) {
@@ -304,9 +305,6 @@ async function handleModelGroup(m, env, ctx) {
   if ((doc.file_size || 0) > MAX_TELEGRAM_FILE_BYTES)
     return say(env, m.chat.id, "⚠️ Файл більший за 20 МБ — Telegram не дає ботам завантажувати такі файли. Стисни модель або розбий архів.", replyTo(m));
 
-  if (!env.BROWSER)
-    return say(env, m.chat.id, "⚠️ Browser Rendering не підключено до воркера — рендер недоступний.", replyTo(m));
-
   // Рендер триває довше, ніж Telegram чекає відповіді, тож виконуємо його у фоні
   const id = `${m.chat.id}:${m.message_id}`;
   const report = { ok: false, error: null, models: 0, rendered: 0, how: "" };
@@ -331,9 +329,6 @@ async function handleModelGroup(m, env, ctx) {
 async function renderDocument(m, env, onStage = () => {}, report = {}) {
   const doc = m.document;
   const fileName = doc.file_name || "model";
-  // Браузер піднімаємо одразу — паралельно з повідомленням і завантаженням файлу з Telegram
-  const browserPromise = acquireBrowser(env);
-  browserPromise.catch(() => {});
   const started = Date.now();
   const progress = await say(env, m.chat.id, `⏳ Рендерю ${fileName}…\nЕтап: підготовка`, replyTo(m));
   const progressId = progress?.ok ? progress.result.message_id : null;
@@ -348,84 +343,88 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
   const dropProgress = () => progressId && api(env, "deleteMessage", { chat_id: m.chat.id, message_id: progressId });
   const fail = async (text) => {
     report.error = text.replace(/^⚠️\s*/, "");
-    browserPromise.then(releaseBrowser, () => {});
     await dropProgress();
     return say(env, m.chat.id, text, replyTo(m));
   };
 
-  stage("отримання файлу з Telegram");
+  stage("завантаження файлу з Telegram");
   const fileInfo = await withTimeout(api(env, "getFile", { file_id: doc.file_id }), 10000, "getFile").catch((e) => ({ ok: false, description: e.message }));
   if (!fileInfo.ok || !fileInfo.result?.file_path)
     return fail("⚠️ Не вдалося отримати файл із Telegram: " + (fileInfo.description || "невідома помилка"));
-
-  const fileUrl = `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${fileInfo.result.file_path}`;
-  const downloadBytes = async () => {
-    const r = await fetch(fileUrl, { signal: AbortSignal.timeout(20000) });
+  let bytes;
+  try {
+    const r = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${fileInfo.result.file_path}`, { signal: AbortSignal.timeout(20000) });
     if (!r.ok) throw new Error("HTTP " + r.status);
-    return new Uint8Array(await r.arrayBuffer());
-  };
-
-  // Браузер сам надсилає готову картинку в Telegram
-  const renderOpts = {
-    send: {
-      url: `https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`,
-      probe: `https://api.telegram.org/bot${env.BOT_TOKEN}/getMe`,
-      chat_id: m.chat.id,
-      thread_id: threadOf(m) || null,
-      reply_to: m.message_id
-    }
-  };
+    bytes = new Uint8Array(await r.arrayBuffer());
+  } catch (e) {
+    return fail("⚠️ Не вдалося завантажити файл: " + String(e?.message || e));
+  }
 
   let collected;
-  if (extensionOf(fileName) === ".zip") {
-    // архів розпаковує воркер (текстури, .bin, .mtl віддаються браузеру з пам'яті)
-    let bytes;
-    try { bytes = await downloadBytes(); } catch { return fail("⚠️ Не вдалося завантажити файл."); }
-    try {
-      collected = collectFiles(fileName, bytes);
-    } catch (e) {
-      return fail("⚠️ Не вдалося розпакувати архів: " + String(e?.message || e));
-    }
-    if (!collected.models.length) return fail("У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).");
-  } else {
-    // одиночну модель браузер качає з Telegram сам; воркер — лише запасний варіант
-    collected = { files: new Map(), models: [normalizePath(fileName) || "model" + extensionOf(fileName)] };
-    let pending = null;
-    renderOpts.directUrl = fileUrl;
-    renderOpts.lazy = () => (pending ||= downloadBytes());
+  try {
+    collected = collectFiles(fileName, bytes);
+  } catch (e) {
+    return fail("⚠️ Не вдалося розпакувати архів: " + String(e?.message || e));
   }
+  if (!collected.models.length) return fail("У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).");
+  report.models = collected.models.length;
 
   api(env, "sendChatAction", Object.assign({ chat_id: m.chat.id, action: "upload_photo" }, threadOf(m) ? { message_thread_id: threadOf(m) } : {}));
 
   let rendered = 0;
-  let result;
-  report.models = collected.models.length;
-  await stage("очікування браузера");
-  const browserReady = browserPromise.then(() => stage("рендер моделі"), () => {});
-  try {
-    result = await renderUpload(browserPromise, collected.files, collected.models, async (path, res) => {
-      if (res.error) {
-        report.error = `${path}: ${res.error}`;
-        await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${path}:\n${res.error.slice(0, 500)}`, replyTo(m));
-        return;
-      }
-      report.how = res.sent ? "браузер → Telegram напряму" : "через воркер";
-      if (res.sent) { rendered++; return; }
-      await stage("відправка фото");
-      const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info), threadOf(m));
-      if (sent?.ok) rendered++;
-      else await say(env, m.chat.id, `⚠️ Рендер ${path} готовий, але Telegram не прийняв фото: ${sent?.description || "?"}`, replyTo(m));
-    }, renderOpts);
-  } catch (e) {
-    return fail("⚠️ Не вдалося запустити браузер для рендеру (можливо, вичерпано денний ліміт Browser Rendering — 10 хв на безкоштовному тарифі): " + String(e?.message || e).slice(0, 300));
+  const errors = [];
+  const sendResult = async (path, jpeg, info, how) => {
+    const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, jpeg, captionFor(path, info) + "\n↖ перспектива · ↗ спереду · ↙ збоку · ↘ згори", threadOf(m));
+    if (sent?.ok) rendered++;
+    else errors.push(`${path}: Telegram не прийняв фото (${sent?.description || "?"})`);
+    report.how = how;
+  };
+
+  // 1) Рендер прямо у воркері — швидко і без витрат браузерних хвилин
+  const needBrowser = [];
+  for (const path of collected.models) {
+    await stage(collected.models.length > 1 ? `рендер ${path}` : "рендер моделі");
+    let res;
+    try {
+      res = softRender(path, collected.files);
+    } catch (e) {
+      if (e instanceof NeedBrowserError) { needBrowser.push({ path, why: e.message }); continue; }
+      errors.push(`${path}: ${String(e?.message || e)}`);
+      continue;
+    }
+    await stage("відправка фото");
+    await sendResult(path, res.jpeg, res.info, "у воркері");
   }
-  void browserReady;
+
+  // 2) Запасний шлях — браузер, лише для моделей, які воркер не потягнув
+  let skipped = [];
+  if (needBrowser.length) {
+    if (!env.BROWSER) {
+      for (const n of needBrowser) errors.push(`${n.path}: потрібен браузерний рендер (${n.why}), але Browser Rendering не підключено`);
+    } else {
+      await stage("браузерний рендер (" + needBrowser.map((n) => n.why).join(", ") + ")");
+      try {
+        const result = await renderUpload(acquireBrowser(env), collected.files, needBrowser.map((n) => n.path), async (path, res) => {
+          if (res.error) { errors.push(`${path}: ${res.error}`); return; }
+          if (res.sent) { rendered++; report.how = "браузер"; return; }
+          await sendResult(path, res.png, res.info, "браузер");
+        });
+        skipped = result.skipped;
+      } catch (e) {
+        errors.push("не вдалося запустити браузер: " + String(e?.message || e).slice(0, 300));
+      }
+    }
+  }
+
   report.rendered = rendered;
-  report.ok = rendered > 0 && rendered === collected.models.length;
-  if (!report.ok && !report.error && result.skipped.length) report.error = "не встиг: " + result.skipped.join(", ");
+  report.ok = rendered === collected.models.length;
+  if (errors.length) report.error = errors.join("; ").slice(0, 600);
+  else if (skipped.length) report.error = "не встиг: " + skipped.join(", ");
   await dropProgress();
-  if (result.skipped.length)
-    await say(env, m.chat.id, `ℹ️ Не встиг відрендерити (${result.skipped.length}): ${result.skipped.join(", ")}.\nНадішли їх окремими файлами.`, replyTo(m));
+  if (errors.length)
+    await say(env, m.chat.id, "⚠️ Не вдалося відрендерити:\n" + errors.map((e) => "• " + e.slice(0, 300)).join("\n"), replyTo(m));
+  if (skipped.length)
+    await say(env, m.chat.id, `ℹ️ Не встиг відрендерити (${skipped.length}): ${skipped.join(", ")}.\nНадішли їх окремими файлами.`, replyTo(m));
   return rendered;
 }
 

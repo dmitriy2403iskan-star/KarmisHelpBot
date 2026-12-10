@@ -18,7 +18,7 @@ var MAX_MODELS_PER_UPLOAD = 6;
 // скільки моделей рендеримо одночасно (окремі вкладки одного браузера)
 var PARALLEL_RENDERS = 3;
 // скільки браузерна сесія лишається «теплою» після рендеру.
-// На безкоштовному тарифі лише 10 хв браузера на добу — тому коротко.
+// Браузер — лише запасний варіант, тож довго тримати сесію немає сенсу.
 var KEEP_ALIVE_MS = 60 * 1000;
 // загальний бюджет часу на рендер усіх моделей одного файлу
 var TIME_BUDGET_MS = 40000;
@@ -105,12 +105,14 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
   setTimeout(() => { if (!window.__RENDER_DONE__ && !window.__RENDER_FAILED__) fail("timeout"); }, 18000);
   try {
     // модулі вантажимо паралельно, а не по черзі
-    const [THREE, { GLTFLoader }, { OBJLoader }, { MTLLoader }, { STLLoader }] = await Promise.all([
+    const [THREE, { GLTFLoader }, { OBJLoader }, { MTLLoader }, { STLLoader }, { DRACOLoader }, { MeshoptDecoder }] = await Promise.all([
       import("three"),
       import("three/addons/loaders/GLTFLoader.js"),
       import("three/addons/loaders/OBJLoader.js"),
       import("three/addons/loaders/MTLLoader.js"),
-      import("three/addons/loaders/STLLoader.js")
+      import("three/addons/loaders/STLLoader.js"),
+      import("three/addons/loaders/DRACOLoader.js"),
+      import("three/addons/libs/meshopt_decoder.module.js")
     ]);
 
     const W = ${WIDTH}, H = ${HEIGHT};
@@ -144,7 +146,10 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
     const object = await new Promise((resolve, reject) => {
       const ext = ${JSON.stringify(ext)};
       if (ext === ".glb" || ext === ".gltf") {
-        new GLTFLoader().load(MODEL_URL, (g) => resolve(g.scene), undefined, reject);
+        // Draco та Meshopt — стиснуті моделі, які не вміє програмний рендер у воркері
+        const draco = new DRACOLoader().setDecoderPath("${cdn}/examples/jsm/libs/draco/gltf/");
+        new GLTFLoader().setDRACOLoader(draco).setMeshoptDecoder(MeshoptDecoder)
+          .load(MODEL_URL, (g) => resolve(g.scene), undefined, reject);
       } else if (ext === ".obj") {
         const loadObj = (materials) => {
           const l = new OBJLoader();

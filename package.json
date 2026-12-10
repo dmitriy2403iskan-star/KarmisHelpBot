@@ -4,7 +4,8 @@
   "type": "module",
   "dependencies": {
     "@cloudflare/puppeteer": "0.0.14",
-    "fflate": "0.8.2"
+    "fflate": "0.8.2",
+    "jpeg-js": "^0.4.4"
   },
   "devDependencies": {
     "wrangler": "^4.172.0"
