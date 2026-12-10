@@ -317,12 +317,19 @@ async function maybeHandleModelUpload(m, env) {
 // Коли всі коди (ліміт = кількість кодів, зараз 3) роздані — бот повідомляє, що їх більше немає.
 var PROMO_PAYLOAD = "promo";
 
+// Коди можна розділяти комою, крапкою з комою, пробілом або новим рядком
+function splitCodes(text) {
+  return [...new Set(String(text || "").split(/[\s,;]+/).map((c) => c.trim()).filter(Boolean))];
+}
+
 async function getPromoCodes(env) {
   const raw = await env.SUPPORT_KV.get("promo:codes");
   if (raw) {
     try {
       const codes = JSON.parse(raw);
-      if (Array.isArray(codes) && codes.length) return codes;
+      // підтримка старих записів, де всі коди потрапили в один рядок через пробіл/новий рядок
+      const flat = Array.isArray(codes) ? splitCodes(codes.join(",")) : [];
+      if (flat.length) return flat;
     } catch {}
   }
   return PROMO_DEFAULT_CODES;
@@ -594,10 +601,10 @@ async function onAdminTop(m, env) {
 
   const setMatch = /^\/setpromocodes(@\w+)?\s+([\s\S]+)$/i.exec(text);
   if (setMatch) {
-    const codes = setMatch[2].split(",").map((s) => s.trim()).filter(Boolean);
+    const codes = splitCodes(setMatch[2]);
     if (!codes.length) return say(env, m.chat.id, "Вкажи коди через кому, напр.: /setpromocodes CODE1, CODE2, CODE3");
     await env.SUPPORT_KV.put("promo:codes", JSON.stringify(codes));
-    return say(env, m.chat.id, `✅ Нові промокоди встановлено (${codes.length}): ${codes.join(", ")}`);
+    return say(env, m.chat.id, `✅ Нові промокоди встановлено (${codes.length}):\n${codes.join("\n")}`);
   }
 
   const broadcastMatch = /^\/broadcast(@\w+)?\s+([\s\S]+)$/i.exec(text);
