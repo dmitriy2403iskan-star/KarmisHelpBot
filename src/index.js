@@ -14,7 +14,7 @@
 
 import {
   isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES,
-  acquireBrowser, releaseBrowser, normalizePath, extensionOf
+  acquireBrowser, releaseBrowser, normalizePath, extensionOf, withTimeout
 } from "./render3d.js";
 
 var CONFIG = {
@@ -216,7 +216,10 @@ async function handleModelGroup(m, env, ctx) {
     console.error("render error", e);
     return say(env, m.chat.id, "⚠️ Помилка рендеру: " + String(e?.message || e).slice(0, 500), replyTo(m));
   });
-  if (ctx?.waitUntil) ctx.waitUntil(job); else await job;
+  // waitUntil дає запас, якщо Telegram перестане чекати; але чекаємо й самі —
+  // так у рендеру більше часу, ніж 30 с фонового режиму. Повтори Telegram відсікає update_id.
+  if (ctx?.waitUntil) ctx.waitUntil(job);
+  await job;
 }
 
 async function renderDocument(m, env) {
@@ -225,8 +228,14 @@ async function renderDocument(m, env) {
   // Браузер піднімаємо одразу — паралельно з повідомленням і завантаженням файлу з Telegram
   const browserPromise = acquireBrowser(env);
   browserPromise.catch(() => {});
-  const progress = await say(env, m.chat.id, `⏳ Рендерю ${fileName}…`, replyTo(m));
+  const started = Date.now();
+  const progress = await say(env, m.chat.id, `⏳ Рендерю ${fileName}…\nЕтап: підготовка`, replyTo(m));
   const progressId = progress?.ok ? progress.result.message_id : null;
+  // Показуємо етап у повідомленні — якщо щось зависне, буде видно, де саме
+  const stage = (name) => progressId && api(env, "editMessageText", {
+    chat_id: m.chat.id, message_id: progressId,
+    text: `⏳ Рендерю ${fileName}…\nЕтап: ${name} (${Math.round((Date.now() - started) / 1000)} с)`
+  });
   const dropProgress = () => progressId && api(env, "deleteMessage", { chat_id: m.chat.id, message_id: progressId });
   const fail = async (text) => {
     browserPromise.then(releaseBrowser, () => {});
@@ -234,13 +243,14 @@ async function renderDocument(m, env) {
     return say(env, m.chat.id, text, replyTo(m));
   };
 
-  const fileInfo = await api(env, "getFile", { file_id: doc.file_id });
+  stage("отримання файлу з Telegram");
+  const fileInfo = await withTimeout(api(env, "getFile", { file_id: doc.file_id }), 10000, "getFile").catch((e) => ({ ok: false, description: e.message }));
   if (!fileInfo.ok || !fileInfo.result?.file_path)
     return fail("⚠️ Не вдалося отримати файл із Telegram: " + (fileInfo.description || "невідома помилка"));
 
   const fileUrl = `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${fileInfo.result.file_path}`;
   const downloadBytes = async () => {
-    const r = await fetch(fileUrl);
+    const r = await fetch(fileUrl, { signal: AbortSignal.timeout(20000) });
     if (!r.ok) throw new Error("HTTP " + r.status);
     return new Uint8Array(await r.arrayBuffer());
   };
@@ -279,6 +289,8 @@ async function renderDocument(m, env) {
 
   let rendered = 0;
   let result;
+  await stage("очікування браузера");
+  const browserReady = browserPromise.then(() => stage("рендер моделі"), () => {});
   try {
     result = await renderUpload(browserPromise, collected.files, collected.models, async (path, res) => {
       if (res.error) {
@@ -286,13 +298,15 @@ async function renderDocument(m, env) {
         return;
       }
       if (res.sent) { rendered++; return; }
+      await stage("відправка фото");
       const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, res.png, captionFor(path, res.info), threadOf(m));
       if (sent?.ok) rendered++;
       else await say(env, m.chat.id, `⚠️ Рендер ${path} готовий, але Telegram не прийняв фото: ${sent?.description || "?"}`, replyTo(m));
     }, renderOpts);
   } catch (e) {
-    return fail("⚠️ Не вдалося запустити браузер для рендеру (можливо, вичерпано ліміт Browser Rendering): " + String(e?.message || e).slice(0, 300));
+    return fail("⚠️ Не вдалося запустити браузер для рендеру (можливо, вичерпано денний ліміт Browser Rendering — 10 хв на безкоштовному тарифі): " + String(e?.message || e).slice(0, 300));
   }
+  void browserReady;
   await dropProgress();
   if (result.skipped.length)
     await say(env, m.chat.id, `ℹ️ Не встиг відрендерити (${result.skipped.length}): ${result.skipped.join(", ")}.\nНадішли їх окремими файлами.`, replyTo(m));

@@ -17,10 +17,19 @@ export var MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024;
 var MAX_MODELS_PER_UPLOAD = 6;
 // скільки моделей рендеримо одночасно (окремі вкладки одного браузера)
 var PARALLEL_RENDERS = 3;
-// скільки браузерна сесія лишається «теплою» після рендеру (макс. 10 хв)
-var KEEP_ALIVE_MS = 10 * 60 * 1000;
-// після відповіді Telegram у воркера є ~30 с; лишаємо запас
-var TIME_BUDGET_MS = 24000;
+// скільки браузерна сесія лишається «теплою» після рендеру.
+// На безкоштовному тарифі лише 10 хв браузера на добу — тому коротко.
+var KEEP_ALIVE_MS = 60 * 1000;
+// загальний бюджет часу на рендер усіх моделей одного файлу
+var TIME_BUDGET_MS = 40000;
+
+export function withTimeout(promise, ms, label) {
+  let t;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { t = setTimeout(() => reject(new Error(label + ": таймаут " + Math.round(ms / 1000) + " с")), ms); })
+  ]).finally(() => clearTimeout(t));
+}
 var VIRTUAL_HOST = "https://model.local/";
 var THREE_VERSION = "0.160.0";
 var WIDTH = 1200, HEIGHT = 900;
@@ -123,7 +132,7 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
     // Якщо не вийде (мережа/CORS) — модель віддасть воркер через віртуальну адресу.
     if (DIRECT_URL) {
       try {
-        const r = await fetch(DIRECT_URL);
+        const r = await fetch(DIRECT_URL, { signal: AbortSignal.timeout(10000) });
         if (!r.ok) throw new Error("HTTP " + r.status);
         MODEL_URL = URL.createObjectURL(await r.blob());
         window.__DIRECT_DL__ = true;
@@ -240,7 +249,7 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
     if (SEND) {
       if (window.__DIRECT_DL__) canSend = true;
       else {
-        try { const pr = await fetch(SEND.probe); canSend = (await pr.json()).ok === true; } catch (e) {}
+        try { const pr = await fetch(SEND.probe, { signal: AbortSignal.timeout(4000) }); canSend = (await pr.json()).ok === true; } catch (e) {}
       }
     }
     if (SEND && canSend) {
@@ -251,7 +260,7 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
         if (SEND.reply_to) { fd.set("reply_to_message_id", String(SEND.reply_to)); fd.set("allow_sending_without_reply", "true"); }
         fd.set("caption", captionFor(SEND.name, info).slice(0, 1000));
         fd.set("photo", blob, "model.jpg");
-        const r = await fetch(SEND.url, { method: "POST", body: fd });
+        const r = await fetch(SEND.url, { method: "POST", body: fd, signal: AbortSignal.timeout(15000) });
         const j = await r.json();
         if (j.ok) window.__SENT__ = true; else window.__SEND_ERR__ = j.description || "error";
       } catch (e) { window.__SEND_ERR__ = String(e && e.message || e); }
@@ -270,7 +279,7 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
 }
 
 async function renderOne(browser, files, modelPath, deadline, opts = {}) {
-  const page = await browser.newPage();
+  const page = await withTimeout(browser.newPage(), 8000, "нова вкладка");
   let mtlPath = null;
   if (extensionOf(modelPath) === ".obj") {
     const stem = modelPath.slice(0, -4).toLowerCase();
@@ -347,15 +356,15 @@ export function captionFor(path, info) {
 // це економить кілька секунд на запуску браузера. Інакше запускаємо нову з keep_alive.
 export async function acquireBrowser(env) {
   try {
-    const active = await puppeteer.sessions(env.BROWSER);
+    const active = await withTimeout(puppeteer.sessions(env.BROWSER), 4000, "список сесій");
     for (const sess of active) {
       if (sess.connectionId) continue; // зайнята іншим запитом
       try {
-        return await puppeteer.connect(env.BROWSER, sess.sessionId);
+        return await withTimeout(puppeteer.connect(env.BROWSER, sess.sessionId), 5000, "підключення до браузера");
       } catch {}
     }
   } catch {}
-  return puppeteer.launch(env.BROWSER, { keep_alive: KEEP_ALIVE_MS });
+  return withTimeout(puppeteer.launch(env.BROWSER, { keep_alive: KEEP_ALIVE_MS }), 25000, "запуск браузера");
 }
 
 // Відпускаємо браузер, але НЕ закриваємо — наступний файл відрендериться швидше
