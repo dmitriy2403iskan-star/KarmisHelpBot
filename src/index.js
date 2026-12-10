@@ -13,7 +13,8 @@
 //   - сам рендер — у src/render3d.js
 
 import {
-  isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES
+  isRenderableUpload, collectFiles, renderUpload, captionFor, MAX_TELEGRAM_FILE_BYTES,
+  acquireBrowser, releaseBrowser
 } from "./render3d.js";
 
 var CONFIG = {
@@ -71,7 +72,7 @@ async function sendPhotoBuffer(env, chatId, replyToMessageId, bytes, caption, th
   if (threadId) form.set("message_thread_id", String(threadId));
   if (replyToMessageId) form.set("reply_to_message_id", String(replyToMessageId));
   if (caption) form.set("caption", caption.slice(0, 1000));
-  form.set("photo", new Blob([bytes], { type: "image/png" }), "model.png");
+  form.set("photo", new Blob([bytes], { type: "image/jpeg" }), "model.jpg");
   const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`, {
     method: "POST",
     body: form
@@ -221,10 +222,17 @@ async function handleModelGroup(m, env, ctx) {
 async function renderDocument(m, env) {
   const doc = m.document;
   const fileName = doc.file_name || "model";
+  // Браузер піднімаємо одразу — паралельно з повідомленням і завантаженням файлу з Telegram
+  const browserPromise = acquireBrowser(env);
+  browserPromise.catch(() => {});
   const progress = await say(env, m.chat.id, `⏳ Рендерю ${fileName}…`, replyTo(m));
   const progressId = progress?.ok ? progress.result.message_id : null;
   const dropProgress = () => progressId && api(env, "deleteMessage", { chat_id: m.chat.id, message_id: progressId });
-  const fail = async (text) => { await dropProgress(); return say(env, m.chat.id, text, replyTo(m)); };
+  const fail = async (text) => {
+    browserPromise.then(releaseBrowser, () => {});
+    await dropProgress();
+    return say(env, m.chat.id, text, replyTo(m));
+  };
 
   const fileInfo = await api(env, "getFile", { file_id: doc.file_id });
   if (!fileInfo.ok || !fileInfo.result?.file_path)
@@ -242,12 +250,12 @@ async function renderDocument(m, env) {
   }
   if (!collected.models.length) return fail("У файлі не знайдено 3D-моделей (.glb, .gltf, .obj, .stl).");
 
-  await api(env, "sendChatAction", { chat_id: m.chat.id, action: "upload_photo" });
+  api(env, "sendChatAction", Object.assign({ chat_id: m.chat.id, action: "upload_photo" }, threadOf(m) ? { message_thread_id: threadOf(m) } : {}));
 
   let rendered = 0;
   let result;
   try {
-    result = await renderUpload(env, collected.files, collected.models, async (path, res) => {
+    result = await renderUpload(browserPromise, collected.files, collected.models, async (path, res) => {
       if (res.error) {
         await say(env, m.chat.id, `⚠️ Не вдалося відрендерити ${path}:\n${res.error.slice(0, 500)}`, replyTo(m));
         return;

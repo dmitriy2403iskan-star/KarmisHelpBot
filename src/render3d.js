@@ -14,7 +14,11 @@ import { unzipSync } from "fflate";
 export var MODEL_EXTENSIONS = [".glb", ".gltf", ".obj", ".stl"];
 // Bot API дозволяє ботам завантажувати файли лише до 20 МБ
 export var MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024;
-var MAX_MODELS_PER_UPLOAD = 4;
+var MAX_MODELS_PER_UPLOAD = 6;
+// скільки моделей рендеримо одночасно (окремі вкладки одного браузера)
+var PARALLEL_RENDERS = 3;
+// скільки браузерна сесія лишається «теплою» після рендеру (макс. 10 хв)
+var KEEP_ALIVE_MS = 10 * 60 * 1000;
 // після відповіді Telegram у воркера є ~30 с; лишаємо запас
 var TIME_BUDGET_MS = 24000;
 var VIRTUAL_HOST = "https://model.local/";
@@ -91,11 +95,14 @@ export function viewerHtml(modelPath, mtlPath) {
   window.addEventListener("unhandledrejection", (e) => fail(e.reason));
   setTimeout(() => { if (!window.__RENDER_DONE__ && !window.__RENDER_FAILED__) fail("timeout"); }, 18000);
   try {
-    const THREE = await import("three");
-    const { GLTFLoader } = await import("three/addons/loaders/GLTFLoader.js");
-    const { OBJLoader } = await import("three/addons/loaders/OBJLoader.js");
-    const { MTLLoader } = await import("three/addons/loaders/MTLLoader.js");
-    const { STLLoader } = await import("three/addons/loaders/STLLoader.js");
+    // модулі вантажимо паралельно, а не по черзі
+    const [THREE, { GLTFLoader }, { OBJLoader }, { MTLLoader }, { STLLoader }] = await Promise.all([
+      import("three"),
+      import("three/addons/loaders/GLTFLoader.js"),
+      import("three/addons/loaders/OBJLoader.js"),
+      import("three/addons/loaders/MTLLoader.js"),
+      import("three/addons/loaders/STLLoader.js")
+    ]);
 
     const W = ${WIDTH}, H = ${HEIGHT};
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -245,7 +252,8 @@ async function renderOne(browser, files, modelPath, deadline) {
     const failed = await page.evaluate(() => window.__RENDER_FAILED__);
     if (failed) throw new Error(failed);
     const info = await page.evaluate(() => window.__RENDER_INFO__);
-    const png = await page.screenshot({ type: "png" });
+    // JPEG стискається і відправляється в Telegram помітно швидше за PNG
+    const png = await page.screenshot({ type: "jpeg", quality: 88 });
     return { png, info };
   } finally {
     await page.close().catch(() => {});
@@ -269,25 +277,48 @@ export function captionFor(path, info) {
     `📐 Розмір (X × Y × Z): ${fmtSize(info.size)} од.`;
 }
 
+// Підключаємося до вже запущеної («теплої») браузерної сесії, якщо вона є —
+// це економить кілька секунд на запуску браузера. Інакше запускаємо нову з keep_alive.
+export async function acquireBrowser(env) {
+  try {
+    const active = await puppeteer.sessions(env.BROWSER);
+    for (const sess of active) {
+      if (sess.connectionId) continue; // зайнята іншим запитом
+      try {
+        return await puppeteer.connect(env.BROWSER, sess.sessionId);
+      } catch {}
+    }
+  } catch {}
+  return puppeteer.launch(env.BROWSER, { keep_alive: KEEP_ALIVE_MS });
+}
+
+// Відпускаємо браузер, але НЕ закриваємо — наступний файл відрендериться швидше
+export async function releaseBrowser(browser) {
+  try { await browser.disconnect(); } catch { try { await browser.close(); } catch {} }
+}
+
 // onResult(path, {png, info} | {error}) викликається для кожної моделі
-export async function renderUpload(env, files, models, onResult) {
-  const started = Date.now();
-  const deadline = started + TIME_BUDGET_MS;
+export async function renderUpload(browserPromise, files, models, onResult) {
+  const deadline = Date.now() + TIME_BUDGET_MS;
   const list = models.slice(0, MAX_MODELS_PER_UPLOAD);
   const skipped = models.slice(MAX_MODELS_PER_UPLOAD);
-  const browser = await puppeteer.launch(env.BROWSER);
+  const browser = await browserPromise;
   const notDone = [];
   try {
-    for (const path of list) {
-      if (Date.now() > deadline - 4000) { notDone.push(path); continue; }
-      try {
-        await onResult(path, await renderOne(browser, files, path, deadline));
-      } catch (e) {
-        await onResult(path, { error: String(e?.message || e) });
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const path = list[next++];
+        if (Date.now() > deadline - 4000) { notDone.push(path); continue; }
+        let res;
+        try { res = await renderOne(browser, files, path, deadline); }
+        catch (e) { res = { error: String(e?.message || e) }; }
+        await onResult(path, res);
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(PARALLEL_RENDERS, list.length) }, worker));
   } finally {
-    await browser.close().catch(() => {});
+    await releaseBrowser(browser);
   }
   return { skipped: skipped.concat(notDone) };
 }
