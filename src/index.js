@@ -20,7 +20,8 @@ import { softRender, NeedBrowserError } from "./softrender.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
-  isOnTopic, getExtraWords, setExtraWords
+  isOnTopic, getExtraWords, setExtraWords,
+  AI_MAX_WARNS, AI_DAILY_LIMIT, BYE, isActivated, activate, getBan, banUser, unbanUser, addWarn, listBans
 } from "./ai.js";
 
 var CONFIG = {
@@ -52,6 +53,9 @@ var CONFIG = {
     "• /ai info — показати базу знань. /ai reset info — стерти до базової.\n" +
     "• /ai status — стан, модель, статистика. /ai off, /ai on — вимкнути/увімкнути.\n" +
     "• Питання не про No Longer Watching Нолик ігнорує ще ДО AI (ліміти не витрачаються).\n" +
+    "• Щоб Нолик відповідав учаснику, той має спершу запустити бота в особистих.\n" +
+    "• Безглуздий / не по темі / jailbreak-запит → «Пока.» + попередження; після 3 з 3 — бан.\n" +
+    "   /ai bans — бан-лист, /ai unban ID або @username, /ai ban ID. Ліміт: " + AI_DAILY_LIMIT + " запитів/добу.\n" +
     "   /ai words add слово — додати своє слово теми, /ai words — список.\n" +
     "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n\n" +
     "3D-рендер:\n" +
@@ -141,6 +145,9 @@ async function handle(update, env, ctx) {
     return;
   }
 
+  // Хто написав боту в особисті — активував Нолика (без цього в групі він не відповідає)
+  if (m.chat.type === "private" && m.from?.id && !(await isActivated(env, m.from.id))) await activate(env, m.from.id);
+
   // Промо-посилання перевіряємо ДО маршрутизації в адмінку —
   // так власник теж може отримати свій промокод по ?start=promo
   if (isPromoStart(m.text)) {
@@ -185,6 +192,18 @@ async function replyNolik(m, env, question) {
     (m.chat.type === "private" && owner && String(m.chat.id) === ADMIN_CHAT_ID);
   if (!allowed) return;
   if (!owner && !(await isAiEnabled(env))) return; // вимкнено — мовчимо
+  if (!owner) {
+    if (await getBan(env, m.from.id)) return; // у бан-листі Нолика — повна тиша
+    if (!(await isActivated(env, m.from.id))) {
+      // підказка не частіше разу на годину для однієї людини
+      const hk = "ai:acthint:" + m.from.id;
+      if (await env.SUPPORT_KV.get(hk)) return;
+      await env.SUPPORT_KV.put(hk, "1", { expirationTtl: 3600 });
+      const bot = await getBotUsername(env);
+      return say(env, m.chat.id, "🔒 Спочатку активуй Нолика в особистих повідомленнях бота — натисни кнопку нижче і «Start». Без цього я не відповідаю.",
+        Object.assign(replyTo(m), bot ? { reply_markup: { inline_keyboard: [[{ text: "🤖 Активувати Нолика", url: `https://t.me/${bot}?start=nolik` }]] } } : {}));
+    }
+  }
   if (!question) {
     const hi = await say(env, m.chat.id, "Я тут 👋 Спрашивай: «Нолик, …» или отвечай на моё сообщение.", replyTo(m));
     if (hi?.ok) await env.SUPPORT_KV.put(`ai:msg:${m.chat.id}:${hi.result.message_id}`, "1", { expirationTtl: 60 * 60 * 24 * 3 });
@@ -204,7 +223,15 @@ async function replyNolik(m, env, question) {
   if (m.is_topic_message && m.message_thread_id) action.message_thread_id = m.message_thread_id;
   await api(env, "sendChatAction", action);
   const res = await askAi(env, `${m.chat.id}:${m.from.id}`, m.from.id, question, { isOwner: owner, who: whoOf(m) });
-  if (res.offtopic) return; // AI теж визнав, що не по темі — мовчимо
+  if (res.offtopic) {
+    if (owner) return say(env, m.chat.id, BYE, replyTo(m));
+    const n = await addWarn(env, m.from.id);
+    if (n >= AI_MAX_WARNS) {
+      await banUser(env, m.from.id, { name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || "—", username: m.from.username || null });
+      return say(env, m.chat.id, `⛔ ${AI_MAX_WARNS} з ${AI_MAX_WARNS} попереджень. Я більше на вас не реагую.`, replyTo(m));
+    }
+    return say(env, m.chat.id, `${BYE}\n⚠️ Попередження ${n} з ${AI_MAX_WARNS}.`, replyTo(m));
+  }
   const text = res.text;
   let last;
   for (let i = 0; i < text.length; i += 4000) last = await say(env, m.chat.id, text.slice(i, i + 4000), replyTo(m));
@@ -312,6 +339,25 @@ async function onOwnerAi(m, env) {
   if (/^(?:reset|clear)\s*info$/i.test(arg)) {
     await env.SUPPORT_KV.delete("ai:knowledge");
     await say(env, chat, "🗑 База знаний сброшена до базовой. Загрузить заново: /ai give info");
+    return true;
+  }
+  if (/^bans?$/i.test(arg)) {
+    const bans = await listBans(env);
+    await say(env, chat, bans.length
+      ? "🚫 Бан-лист Нолика:\n" + bans.map((b) => `• ${b.name || "?"}${b.username ? " @" + b.username : ""} — ID ${b.id}`).join("\n") + "\n\nРозбанити: /ai unban ID або @username"
+      : "Бан-лист Нолика порожній.");
+    return true;
+  }
+  if ((r = /^(unban|ban)\s+(@?[\w\d-]+)$/i.exec(arg))) {
+    let id = r[2];
+    if (id.startsWith("@") || !/^-?\d+$/.test(id)) {
+      const uname = id.replace(/^@/, "").toLowerCase();
+      const hit = (await listBans(env)).find((b) => (b.username || "").toLowerCase() === uname);
+      if (!hit) { await say(env, chat, "Не знайшов такого username у бан-листі. Вкажи числовий ID."); return true; }
+      id = hit.id;
+    }
+    if (r[1].toLowerCase() === "unban") { await unbanUser(env, id); await say(env, chat, `✅ ID ${id} розбанено, попередження обнулено.`); }
+    else { await banUser(env, id, { name: "вручну" }); await say(env, chat, `🚫 ID ${id} у бан-листі Нолика.`); }
     return true;
   }
   if ((r = /^words?(?:\s+(add|del|remove|clear)\s*([\s\S]*))?$/i.exec(arg))) {
@@ -818,6 +864,9 @@ async function onUser(m, env) {
 
   if (await env.SUPPORT_KV.get("ban:" + uid))
     return say(env, m.chat.id, CONFIG.banned);
+
+  if (m.text && /^\/start(@\w+)?\s+nolik(\s|$)/i.test(m.text.trim()))
+    return say(env, m.chat.id, "✅ Нолик активовано! Тепер він відповідатиме тобі в групі команди.\n\nПитання — тільки про No Longer Watching. За безглузді запити — попередження, після " + AI_MAX_WARNS + " з " + AI_MAX_WARNS + " Нолик перестає тобі відповідати.");
 
   if (m.text && /^\/(start|help|faq)(@\w+)?(\s|$)/i.test(m.text)) {
     await env.SUPPORT_KV.delete("mode:" + uid);
