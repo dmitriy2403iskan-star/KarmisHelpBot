@@ -57,10 +57,22 @@ var IDENTITY = mat4FromTRS();
 
 function baseName(p) { return String(p).split("/").pop().toLowerCase(); }
 
+var IMAGE_EXTS = [".png", ".jpg", ".jpeg", ".tga"];
+var stemOf = (n) => { const i = n.lastIndexOf("."); return i === -1 ? n : n.slice(0, i); };
+
+// Шукаємо файл якомога терпиміше: точний шлях → без урахування регістру → лише ім'я файлу →
+// те саме ім'я з іншим розширенням (MTL посилається на .tga, а в архіві .png)
 function findFile(files, path) {
+  path = String(path || "").replace(/\\/g, "/").replace(/^["']|["']$/g, "");
   if (files.has(path)) return files.get(path);
+  const lower = path.toLowerCase();
+  for (const [k, v] of files) if (k.toLowerCase() === lower) return v;
   const b = baseName(path);
   for (const [k, v] of files) if (baseName(k) === b) return v;
+  const st = stemOf(b);
+  if (IMAGE_EXTS.some((e) => b.endsWith(e))) {
+    for (const [k, v] of files) { const kb = baseName(k); if (stemOf(kb) === st && IMAGE_EXTS.some((e) => kb.endsWith(e))) return v; }
+  }
   return null;
 }
 
@@ -69,6 +81,8 @@ function dirOf(p) { const i = p.lastIndexOf("/"); return i === -1 ? "" : p.slice
 function resolveUri(base, uri) {
   let u;
   try { u = decodeURIComponent(uri); } catch { u = uri; }
+  u = u.replace(/\\/g, "/");
+  if (/^[a-z]:\//i.test(u) || u.startsWith("/")) return u; // абсолютний шлях з чужого ПК — шукатимемо за ім'ям
   const parts = (dirOf(base) + u).split("/");
   const out = [];
   for (const p of parts) { if (!p || p === ".") continue; if (p === "..") out.pop(); else out.push(p); }
@@ -89,6 +103,39 @@ function dataUriBytes(uri) {
 }
 
 // ---------- текстури ----------
+function looksLikeTga(bytes) {
+  return bytes.length > 18 && bytes[1] <= 1 && [1, 2, 3, 9, 10, 11].includes(bytes[2]) && [8, 15, 16, 24, 32].includes(bytes[16]);
+}
+
+function decodeTga(bytes) {
+  const idLen = bytes[0], cmapType = bytes[1], type = bytes[2];
+  const cmapLen = bytes[5] | (bytes[6] << 8), cmapDepth = bytes[7];
+  const w = bytes[12] | (bytes[13] << 8), h = bytes[14] | (bytes[15] << 8), bpp = bytes[16], desc = bytes[17];
+  let off = 18 + idLen + (cmapType ? cmapLen * (cmapDepth >> 3) : 0);
+  const px = bpp >> 3, rle = type >= 9, gray = type === 3 || type === 11;
+  const raw = new Uint8Array(w * h * px);
+  if (rle) {
+    let o = 0;
+    while (o < raw.length && off < bytes.length) {
+      const hdr = bytes[off++], n = (hdr & 127) + 1;
+      if (hdr & 128) { for (let i = 0; i < n; i++) for (let k = 0; k < px; k++) raw[o++] = bytes[off + k]; off += px; }
+      else { raw.set(bytes.subarray(off, off + n * px), o); o += n * px; off += n * px; }
+    }
+  } else raw.set(bytes.subarray(off, off + raw.length));
+  const out = new Uint8Array(w * h * 4);
+  const topDown = (desc & 0x20) !== 0;
+  for (let y = 0; y < h; y++) {
+    const sy = topDown ? y : h - 1 - y;
+    for (let x = 0; x < w; x++) {
+      const i = (sy * w + x) * px, o = (y * w + x) * 4;
+      if (gray) { out[o] = out[o + 1] = out[o + 2] = raw[i]; out[o + 3] = 255; }
+      else if (px === 2) { const v = raw[i] | (raw[i + 1] << 8); out[o] = ((v >> 10) & 31) * 8; out[o + 1] = ((v >> 5) & 31) * 8; out[o + 2] = (v & 31) * 8; out[o + 3] = 255; }
+      else { out[o] = raw[i + 2]; out[o + 1] = raw[i + 1]; out[o + 2] = raw[i]; out[o + 3] = px === 4 ? raw[i + 3] : 255; }
+    }
+  }
+  return { w, h, data: out };
+}
+
 function imageSize(bytes) {
   if (bytes[0] === 0x89 && bytes[1] === 0x50) { // PNG
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -107,6 +154,7 @@ function imageSize(bytes) {
     }
     return { type: "jpeg", w: 0, h: 0 };
   }
+  if (looksLikeTga(bytes)) return { type: "tga", w: bytes[12] | (bytes[13] << 8), h: bytes[14] | (bytes[15] << 8) };
   return null;
 }
 
@@ -176,16 +224,31 @@ function decodePng(bytes) {
   return { w, h, data: out };
 }
 
-function makeTextureLoader() {
+function sniffFormat(bytes) {
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57 && bytes[9] === 0x45) return "WebP";
+  if (bytes[0] === 0x44 && bytes[1] === 0x44 && bytes[2] === 0x53) return "DDS";
+  if (bytes[0] === 0xab && bytes[1] === 0x4b && bytes[2] === 0x54 && bytes[3] === 0x58) return "KTX2";
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "BMP";
+  return "невідомий";
+}
+
+function makeTextureLoader(warnings) {
   let budget = MAX_TOTAL_TEXTURE_PIXELS;
   const cache = new Map();
-  return (bytes, key) => {
-    if (!bytes) return null;
+  return (bytes, key, name) => {
+    const label = name || key;
     if (cache.has(key)) return cache.get(key);
+    if (!bytes) {
+      warnings.push(`текстуру «${label}» не знайдено — надішли .zip разом із файлами текстур`);
+      cache.set(key, null);
+      return null;
+    }
     const info = imageSize(bytes);
     if (!info) {
-      // WebP браузер покаже правильно; інші невідомі формати (KTX2…) — малюємо без текстури
-      if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[8] === 0x57 && bytes[9] === 0x45) throw new NeedBrowserError("WebP-текстури");
+      const fmt = sniffFormat(bytes);
+      // WebP браузер покаже правильно
+      if (fmt === "WebP") throw new NeedBrowserError("WebP-текстури");
+      warnings.push(`текстура «${label}» у форматі ${fmt} — не підтримується, переконвертуй у PNG або JPEG`);
       cache.set(key, null);
       return null;
     }
@@ -195,9 +258,11 @@ function makeTextureLoader() {
     let tex;
     try {
       tex = info.type === "png" ? decodePng(bytes)
+        : info.type === "tga" ? decodeTga(bytes)
         : (() => { const d = jpeg.decode(bytes, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: 20, maxMemoryUsageInMB: 64 }); return { w: d.width, h: d.height, data: d.data }; })();
     } catch (e) {
       if (e instanceof NeedBrowserError) throw e;
+      warnings.push(`текстуру «${label}» не вдалося прочитати (${String(e?.message || e).slice(0, 80)})`);
       tex = null;
     }
     cache.set(key, tex);
@@ -209,7 +274,7 @@ function makeTextureLoader() {
 var COMP = { 5120: [Int8Array, 1], 5121: [Uint8Array, 1], 5122: [Int16Array, 2], 5123: [Uint16Array, 2], 5125: [Uint32Array, 4], 5126: [Float32Array, 4] };
 var NCOMP = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
 
-function parseGltf(path, bytes, files, loadTex) {
+function parseGltf(path, bytes, files, loadTex, warnings) {
   let json, bin = null;
   if (bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46) { // "glTF"
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -297,7 +362,8 @@ function parseGltf(path, bytes, files, loadTex) {
       else if (img.uri?.startsWith("data:")) bytes = dataUriBytes(img.uri);
       else if (img.uri) bytes = findFile(files, resolveUri(path, img.uri));
     }
-    const tex = loadTex(bytes, "gltf:" + ti);
+    const name = img?.uri && !img.uri.startsWith("data:") ? img.uri : (img?.name || t?.name || `текстура №${ti}`);
+    const tex = loadTex(bytes, "gltf:" + ti, name);
     textures.set(ti, tex);
     return tex;
   };
@@ -306,8 +372,12 @@ function parseGltf(path, bytes, files, loadTex) {
     const pbr = m.pbrMetallicRoughness || {};
     const sg = m.extensions?.KHR_materials_pbrSpecularGlossiness;
     const f = pbr.baseColorFactor || sg?.diffuseFactor || [1, 1, 1, 1];
-    const ti = pbr.baseColorTexture?.index ?? sg?.diffuseTexture?.index;
-    return { color: [f[0], f[1], f[2]], tex: texFor(ti), texIndex: ti, flipV: false };
+    let info = pbr.baseColorTexture || sg?.diffuseTexture;
+    let color = [f[0], f[1], f[2]];
+    if (!info && m.emissiveTexture) { info = m.emissiveTexture; color = [1, 1, 1]; } // «запечені» моделі часто кладуть колір в emissive
+    const ti = info?.index;
+    const tt = info?.extensions?.KHR_texture_transform || null;
+    return { color, tex: texFor(ti), texIndex: ti, texCoord: tt?.texCoord ?? info?.texCoord ?? 0, transform: tt, flipV: false };
   });
   const defaultMat = { color: [0.6, 0.65, 0.69], tex: null, flipV: false };
 
@@ -344,9 +414,17 @@ function parseGltf(path, bytes, files, loadTex) {
           }
         }
         const mat = prim.material != null ? materials[prim.material] : defaultMat;
-        const uvSet = prim.material != null ? (json.materials[prim.material].pbrMetallicRoughness?.baseColorTexture?.texCoord || 0) : 0;
-        const uvAttr = prim.attributes["TEXCOORD_" + uvSet];
-        const uv = mat.tex && uvAttr != null ? readAccessor(uvAttr).data : null;
+        const uvAttr = prim.attributes["TEXCOORD_" + (mat.texCoord || 0)];
+        let uv = mat.tex && uvAttr != null ? readAccessor(uvAttr).data : null;
+        if (uv && mat.transform) { // KHR_texture_transform: зсув/масштаб/поворот UV (атласи)
+          const [ox, oy] = mat.transform.offset || [0, 0], [sx, sy] = mat.transform.scale || [1, 1], r = mat.transform.rotation || 0;
+          const c = Math.cos(r), sn = Math.sin(r);
+          for (let i = 0; i < uv.length; i += 2) {
+            const u0 = uv[i] * sx, v0 = uv[i + 1] * sy;
+            uv[i] = c * u0 + sn * v0 + ox; uv[i + 1] = -sn * u0 + c * v0 + oy;
+          }
+        }
+        if (mat.tex && uvAttr == null) warnings.push("у моделі є текстура, але немає UV-розгортки — текстуру не накласти");
         let col = null;
         if (prim.attributes.COLOR_0 != null) {
           const C = readAccessor(prim.attributes.COLOR_0);
@@ -385,24 +463,44 @@ function parseGltf(path, bytes, files, loadTex) {
 }
 
 // ---------- OBJ (+MTL) ----------
+// аргументи опцій у map_* (щоб відрізнити їх від імені файлу)
+var MTL_OPT_ARGS = { "-blendu": 1, "-blendv": 1, "-bm": 1, "-boost": 1, "-cc": 1, "-clamp": 1, "-imfchan": 1, "-mm": 2, "-o": 3, "-s": 3, "-t": 3, "-texres": 1, "-type": 1 };
+
+function mtlMapFile(tokens) {
+  let i = 0;
+  while (i < tokens.length - 1 && tokens[i].startsWith("-") && MTL_OPT_ARGS[tokens[i].toLowerCase()] != null) {
+    const k = tokens[i].toLowerCase();
+    if (["-o", "-s", "-t"].includes(k)) { // 1–3 числа
+      i++;
+      let n = 0;
+      while (n < 3 && i < tokens.length - 1 && tokens[i] !== "" && !isNaN(+tokens[i])) { i++; n++; }
+    } else i += 1 + MTL_OPT_ARGS[k];
+  }
+  return tokens.slice(i).join(" ");
+}
+
 function parseMtl(text, objPath, files, loadTex) {
   const mats = {};
   let cur = null;
   for (const line of text.split(/\r?\n/)) {
     const t = line.trim().split(/\s+/);
-    if (t[0] === "newmtl") { cur = mats[t.slice(1).join(" ")] = { color: [0.8, 0.8, 0.8], tex: null, flipV: true }; }
+    const key = (t[0] || "").toLowerCase();
+    if (key === "newmtl") { cur = mats[t.slice(1).join(" ")] = { color: [0.8, 0.8, 0.8], tex: null, flipV: true }; }
     else if (!cur) continue;
-    else if (t[0] === "Kd") cur.color = [+t[1], +t[2], +t[3]];
-    else if (t[0] === "map_Kd") {
-      const file = t[t.length - 1];
+    else if (key === "kd") cur.color = [+t[1], +t[2], +t[3]];
+    else if (key === "map_kd" || (key === "map_ka" && !cur.texName)) {
+      const file = mtlMapFile(t.slice(1));
+      if (!file) continue;
       cur.texName = file;
-      cur.tex = loadTex(findFile(files, resolveUri(objPath, file)), "obj:" + file);
+      cur.tex = loadTex(findFile(files, resolveUri(objPath, file)), "obj:" + file, file);
     }
   }
+  // якщо Kd майже чорний, а текстура є — не даємо йому «з'їсти» текстуру
+  for (const m of Object.values(mats)) if (m.tex && Math.max(...m.color) < 0.05) m.color = [1, 1, 1];
   return mats;
 }
 
-function parseObj(path, bytes, files, loadTex) {
+function parseObj(path, bytes, files, loadTex, warnings) {
   const text = new TextDecoder().decode(bytes);
   const P = [], T = [], N = [];
   const groups = new Map(); // matName → {pos,uv,nrm} масиви
@@ -420,8 +518,10 @@ function parseObj(path, bytes, files, loadTex) {
     else if (t[0] === "vt") T.push(+t[1], +(t[2] || 0));
     else if (t[0] === "vn") N.push(+t[1], +t[2], +t[3]);
     else if (t[0] === "mtllib") {
-      const f = findFile(files, resolveUri(path, t.slice(1).join(" ")));
+      const name = t.slice(1).join(" ");
+      const f = findFile(files, resolveUri(path, name)) || findFile(files, stemOf(path) + ".mtl");
       if (f) mtl = Object.assign(mtl, parseMtl(new TextDecoder().decode(f), path, files, loadTex));
+      else warnings.push(`файл матеріалів «${name}» не знайдено — надішли .zip разом із .mtl і текстурами`);
     } else if (t[0] === "usemtl") curMat = t.slice(1).join(" ");
     else if (t[0] === "f") {
       const vs = t.slice(1).map((s) => {
@@ -446,6 +546,7 @@ function parseObj(path, bytes, files, loadTex) {
     if (!vc) continue;
     const mat = mtl[name] || { color: [0.6, 0.65, 0.69], tex: null, flipV: true };
     if (mtl[name]) usedMats.add(name);
+    if (mat.tex && !grp.hasUv) warnings.push(`матеріал «${name}» має текстуру, але в моделі немає UV-координат`);
     meshes.push({
       pos: Float32Array.from(grp.pos), nrm: grp.hasN ? Float32Array.from(grp.nrm).map((v) => v) : null,
       uv: grp.hasUv && mat.tex ? Float32Array.from(grp.uv) : null, col: null,
@@ -683,9 +784,10 @@ export function softRender(path, files) {
   const ext = path.slice(path.lastIndexOf(".")).toLowerCase();
   const bytes = files.get(path);
   if (!bytes) throw new Error("файл не знайдено: " + path);
-  const loadTex = makeTextureLoader();
-  const model = ext === ".glb" || ext === ".gltf" ? parseGltf(path, bytes, files, loadTex)
-    : ext === ".obj" ? parseObj(path, bytes, files, loadTex)
+  const warnings = [];
+  const loadTex = makeTextureLoader(warnings);
+  const model = ext === ".glb" || ext === ".gltf" ? parseGltf(path, bytes, files, loadTex, warnings)
+    : ext === ".obj" ? parseObj(path, bytes, files, loadTex, warnings)
     : ext === ".stl" ? parseStl(bytes)
     : null;
   if (!model) throw new Error("непідтримуваний формат " + ext);
@@ -735,6 +837,7 @@ export function softRender(path, files) {
   const jpg = jpeg.encode({ data: out, width: W, height: H }, 88).data;
   return {
     jpeg: new Uint8Array(jpg.buffer, jpg.byteOffset, jpg.byteLength),
-    info: { tris: Math.round(tris), verts, meshes: meshes.length, materials: model.materials, textures: model.textures, size }
+    info: { tris: Math.round(tris), verts, meshes: meshes.length, materials: model.materials, textures: model.textures, size },
+    warnings: [...new Set(warnings)]
   };
 }
