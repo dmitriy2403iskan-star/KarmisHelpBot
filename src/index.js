@@ -19,7 +19,8 @@ import {
 import { softRender, NeedBrowserError } from "./softrender.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
-  askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled
+  askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
+  isOnTopic, getExtraWords, setExtraWords
 } from "./ai.js";
 
 var CONFIG = {
@@ -50,6 +51,8 @@ var CONFIG = {
     "• /ai set info текст — ЗАМІНИТИ всю базу знань.\n" +
     "• /ai info — показати базу знань. /ai reset info — стерти до базової.\n" +
     "• /ai status — стан, модель, статистика. /ai off, /ai on — вимкнути/увімкнути.\n" +
+    "• Питання не про No Longer Watching Нолик ігнорує ще ДО AI (ліміти не витрачаються).\n" +
+    "   /ai words add слово — додати своє слово теми, /ai words — список.\n" +
     "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n\n" +
     "3D-рендер:\n" +
     "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
@@ -187,10 +190,21 @@ async function replyNolik(m, env, question) {
     if (hi?.ok) await env.SUPPORT_KV.put(`ai:msg:${m.chat.id}:${hi.result.message_id}`, "1", { expirationTtl: 60 * 60 * 24 * 3 });
     return;
   }
+  // Фільтр теми ДО виклику AI: не про No Longer Watching — ігноруємо, ліміти не витрачаються.
+  // Коротке уточнення у відповідь на повідомлення Нолика («а подробнее?») пропускаємо.
+  const re = m.reply_to_message;
+  const followUp = re?.from?.is_bot && question.length <= 80 &&
+    (await env.SUPPORT_KV.get(`ai:msg:${m.chat.id}:${re.message_id}`));
+  if (!followUp && !(await isOnTopic(env, question))) {
+    if (m.chat.type === "private" && owner)
+      await say(env, m.chat.id, "⛔ Не про No Longer Watching — пропущено, AI не викликався.\nЯкщо це все ж про проєкт — додай слово: /ai words add слово", { reply_to_message_id: m.message_id });
+    return;
+  }
   const action = { chat_id: m.chat.id, action: "typing" };
   if (m.is_topic_message && m.message_thread_id) action.message_thread_id = m.message_thread_id;
   await api(env, "sendChatAction", action);
   const res = await askAi(env, `${m.chat.id}:${m.from.id}`, m.from.id, question, { isOwner: owner, who: whoOf(m) });
+  if (res.offtopic) return; // AI теж визнав, що не по темі — мовчимо
   const text = res.text;
   let last;
   for (let i = 0; i < text.length; i += 4000) last = await say(env, m.chat.id, text.slice(i, i + 4000), replyTo(m));
@@ -298,6 +312,17 @@ async function onOwnerAi(m, env) {
   if (/^(?:reset|clear)\s*info$/i.test(arg)) {
     await env.SUPPORT_KV.delete("ai:knowledge");
     await say(env, chat, "🗑 База знаний сброшена до базовой. Загрузить заново: /ai give info");
+    return true;
+  }
+  if ((r = /^words?(?:\s+(add|del|remove|clear)\s*([\s\S]*))?$/i.exec(arg))) {
+    let words = await getExtraWords(env);
+    const list = (r[2] || "").split(/[,\n]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
+    const op = (r[1] || "").toLowerCase();
+    if (op === "add") words = await setExtraWords(env, [...words, ...list]);
+    else if (op === "del" || op === "remove") words = await setExtraWords(env, words.filter((w) => !list.includes(w)));
+    else if (op === "clear") words = await setExtraWords(env, []);
+    await say(env, chat, "🔑 Додаткові слова теми (крім вбудованих):\n" + (words.join(", ") || "немає") +
+      "\n\nСлово ловиться як початок: «котик» спрацює і на «котики», «котиків».\n/ai words add слово1, слово2 — додати\n/ai words del слово — прибрати\n/ai words clear — очистити");
     return true;
   }
   if (/^status$/i.test(arg)) { await say(env, chat, await aiStatusText(env, await getModelGroupId(env))); return true; }
