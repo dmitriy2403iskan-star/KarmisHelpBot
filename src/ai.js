@@ -13,7 +13,7 @@ export const AI_MAX_KNOWLEDGE = 40000;      // символів у базі зн
 const HISTORY_TURNS = 6;
 const HISTORY_TTL = 60 * 60 * 6;
 const MAX_QUESTION = 3000;
-const AI_TIMEOUT_MS = 30000;
+const AI_TIMEOUT_MS = 22000;
 
 // Мінімальна публічна основа. Все інше власник завантажує через /ai give info.
 export const AI_BASE_KNOWLEDGE = `No Longer Watching (NLW) — сюжетная игра от первого лица про войну. Украина, Харьков. Находится в разработке.
@@ -163,11 +163,36 @@ function withTimeout(p, ms) {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function runModel(env, model, messages) {
-  const res = await withTimeout(env.AI.run(model, { messages, max_tokens: 1500, temperature: 0.4 }), AI_TIMEOUT_MS);
+async function runModel(env, model, messages, max_tokens = 1500) {
+  const input = { messages, max_tokens, temperature: 0.3 };
+  // без «роздумів» відповідь у рази швидша (моделі, що не підтримують, параметр ігнорують)
+  if (/glm|qwen|gemma|deepseek|kimi/i.test(model)) input.chat_template_kwargs = { enable_thinking: false };
+  const res = await withTimeout(env.AI.run(model, input), AI_TIMEOUT_MS);
   const text = extractText(res);
-  if (!text) throw new Error("empty response");
+  if (!text) throw new Error("порожня відповідь моделі");
   return text;
+}
+
+async function saveLastError(env, model, e) {
+  const msg = `${new Date().toISOString().slice(0, 16).replace("T", " ")} ${model}: ${String(e?.message || e).slice(0, 300)}`;
+  await env.SUPPORT_KV.put("ai:lasterr", msg, { expirationTtl: 60 * 60 * 24 * 7 }).catch(() => {});
+}
+
+// Діагностика для власника: коротко питає кожну модель і міряє час
+export async function pingModels(env) {
+  if (!env.AI) return "❌ Немає біндінгу AI у воркері.";
+  const models = [...new Set([await getAiModel(env), AI_FALLBACK_MODEL])];
+  const lines = [];
+  for (const model of models) {
+    const t0 = Date.now();
+    try {
+      const text = await runModel(env, model, [{ role: "user", content: "Ответь одним словом: работаешь?" }], 50);
+      lines.push(`✅ ${model} — ${((Date.now() - t0) / 1000).toFixed(1)} с: «${text.slice(0, 60)}»`);
+    } catch (e) {
+      lines.push(`❌ ${model} — ${((Date.now() - t0) / 1000).toFixed(1)} с: ${String(e?.message || e).slice(0, 200)}`);
+    }
+  }
+  return "🩺 Перевірка моделей Нолика:\n" + lines.join("\n");
 }
 
 // scope — де живе історія розмови (чат + користувач). Повертає { text, error? }
@@ -197,11 +222,12 @@ export async function askAi(env, scope, uid, question, { isOwner = false, who = 
   let text, lastErr;
   for (const model of [primary, AI_FALLBACK_MODEL].filter((x, i, a) => a.indexOf(x) === i)) {
     try { text = await runModel(env, model, messages); break; }
-    catch (e) { lastErr = e; console.error("AI model failed", model, e); }
+    catch (e) { lastErr = e; console.error("AI model failed", model, e); await saveLastError(env, model, e); }
   }
   if (!text) {
     await bumpStat(env, "err");
-    return { error: String(lastErr), text: "😔 Нолик сейчас не отвечает. Попробуй через минуту." };
+    return { error: String(lastErr), text: "😔 Нолик сейчас не отвечает. Попробуй через минуту." +
+      (isOwner ? `\n\n(для тебя: ${String(lastErr?.message || lastErr).slice(0, 300)})` : "") };
   }
   if (isByeAnswer(text)) {
     // не по темі: в історію не пишемо, але запит у ліміт рахуємо
@@ -246,7 +272,8 @@ export async function aiStatusText(env, group) {
     `Модель: ${model}\nРезерв: ${AI_FALLBACK_MODEL}\n` +
     `База знаний: ${custom ? `загружена (${custom.length} симв.)` : "только базовая — загрузи /ai give info"}\n` +
     `Лимит: ${AI_DAILY_LIMIT} вопросов/сутки на участника, у тебя без лимита\n\n` +
-    `Сегодня: ответов ${s.ok || 0}, «Пока.» ${s.bye || 0}, ошибок ${s.err || 0}`;
+    `Сегодня: ответов ${s.ok || 0}, «Пока.» ${s.bye || 0}, ошибок ${s.err || 0}` +
+    `\nПоследняя ошибка: ${(await env.SUPPORT_KV.get("ai:lasterr")) || "нет"}\n\nПроверить модели: /ai ping`;
 }
 
 // ===== Активація, попередження, бан =====

@@ -21,7 +21,7 @@ import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
   isOnTopic, getExtraWords, setExtraWords,
-  AI_MAX_WARNS, AI_DAILY_LIMIT, BYE, isActivated, activate, getBan, banUser, unbanUser, addWarn, listBans
+  AI_MAX_WARNS, AI_DAILY_LIMIT, BYE, pingModels, isActivated, activate, getBan, banUser, unbanUser, addWarn, listBans
 } from "./ai.js";
 
 var CONFIG = {
@@ -51,7 +51,8 @@ var CONFIG = {
     "   Або надішли файл .txt/.md з підписом /ai give info.\n" +
     "• /ai set info текст — ЗАМІНИТИ всю базу знань.\n" +
     "• /ai info — показати базу знань. /ai reset info — стерти до базової.\n" +
-    "• /ai status — стан, модель, статистика. /ai off, /ai on — вимкнути/увімкнути.\n" +
+    "• /ai status — стан, модель, статистика, остання помилка. /ai ping — перевірити моделі.\n" +
+    "• /ai off, /ai on — вимкнути/увімкнути.\n" +
     "• Питання не про No Longer Watching Нолик ігнорує ще ДО AI (ліміти не витрачаються).\n" +
     "• Щоб Нолик відповідав учаснику, той має спершу запустити бота в особистих.\n" +
     "• Безглуздий / не по темі / jailbreak-запит → «Пока.» + попередження; після 3 з 3 — бан.\n" +
@@ -215,6 +216,8 @@ async function replyNolik(m, env, question) {
   const followUp = re?.from?.is_bot && question.length <= 80 &&
     (await env.SUPPORT_KV.get(`ai:msg:${m.chat.id}:${re.message_id}`));
   if (!followUp && !(await isOnTopic(env, question))) {
+    if (owner && m.chat.type !== "private")
+      return say(env, m.chat.id, BYE + " (фільтр слів, AI не викликався — це бачиш тільки ти)", replyTo(m));
     if (m.chat.type === "private" && owner)
       await say(env, m.chat.id, "⛔ Не про No Longer Watching — пропущено, AI не викликався.\nЯкщо це все ж про проєкт — додай слово: /ai words add слово", { reply_to_message_id: m.message_id });
     return;
@@ -270,7 +273,7 @@ async function onOwnerAi(m, env) {
   const legacy = /^\/aigiveinfo(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
   if (!cmd && !legacy) {
     // режим збору довгого тексту: усе, що не команда, дописуємо в буфер
-    if (collecting && m.text && !m.reply_to_message && !text.startsWith("/")) {
+    if (collecting && m.text && !m.reply_to_message && !text.startsWith("/") && !NOLIK_RE.test(text)) {
       const buf = (collecting === "1" ? "" : collecting) + (collecting === "1" ? "" : "\n") + m.text;
       await env.SUPPORT_KV.put("ai:collect", buf, { expirationTtl: 1800 });
       await say(env, chat, `📥 Принял (${buf.length} симв.). Ещё текст — или /ai done, чтобы сохранить.`);
@@ -339,6 +342,11 @@ async function onOwnerAi(m, env) {
   if (/^(?:reset|clear)\s*info$/i.test(arg)) {
     await env.SUPPORT_KV.delete("ai:knowledge");
     await say(env, chat, "🗑 База знаний сброшена до базовой. Загрузить заново: /ai give info");
+    return true;
+  }
+  if (/^ping$/i.test(arg)) {
+    await api(env, "sendChatAction", { chat_id: chat, action: "typing" });
+    await say(env, chat, await pingModels(env));
     return true;
   }
   if (/^bans?$/i.test(arg)) {
@@ -1077,7 +1085,10 @@ export default {
       if (await env.SUPPORT_KV.get(key)) return new Response("ok");
       await env.SUPPORT_KV.put(key, "1", { expirationTtl: 600 });
     }
-    try { await handle(update, env, ctx); } catch (e) { console.error("handler error", e); }
+    // waitUntil — щоб обробка (AI, рендер) не обірвалася, якщо Telegram перестане чекати
+    const job = handle(update, env, ctx).catch((e) => console.error("handler error", e));
+    ctx.waitUntil(job);
+    await job;
     return new Response("ok");
   }
 };
