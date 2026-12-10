@@ -69,8 +69,9 @@ var TTL = 60 * 60 * 24 * 30;
 var PROMO_DEFAULT_CODES = ["#NLW", "#Maksym", "#Dokota"];
 
 // ===== Рендер 3D-моделей: дозволена група =====
-// Значення за замовчуванням; власник може змінити командою /setmodelgroup прямо в потрібній групі.
-var MODEL_GROUP_ID = "-1005618086920";
+// ЄДИНА дозволена група команди. Зашита в код і НЕ змінюється командами:
+// і Нолик, і 3D-рендер працюють тільки тут, в усіх інших групах бот мовчить.
+var TEAM_GROUP_ID = "-1005618086920";
 
 var api = (env, method, body) =>
   fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
@@ -126,7 +127,7 @@ async function handle(update, env, ctx) {
   if (m.chat.type === "group" || m.chat.type === "supergroup") {
     if (await maybeHandleGroupSetup(m, env)) return;
     // Групу команди обробляємо окремо; в інших групах бот (і Нолик) мовчить
-    if (String(m.chat.id) === (await getModelGroupId(env))) {
+    if (String(m.chat.id) === TEAM_GROUP_ID) {
       // Нолик відповідає в будь-якій гілці групи команди
       const q = await nolikQuestion(m, env);
       if (q !== null) return replyNolik(m, env, q);
@@ -176,6 +177,10 @@ function whoOf(m) {
 
 async function replyNolik(m, env, question) {
   const owner = isOwner(m);
+  // Жорсткий захист: тільки група команди або особистий чат власника
+  const allowed = String(m.chat.id) === TEAM_GROUP_ID ||
+    (m.chat.type === "private" && owner && String(m.chat.id) === ADMIN_CHAT_ID);
+  if (!allowed) return;
   if (!owner && !(await isAiEnabled(env))) return; // вимкнено — мовчимо
   if (!question) {
     const hi = await say(env, m.chat.id, "Я тут 👋 Спрашивай: «Нолик, …» или отвечай на моё сообщение.", replyTo(m));
@@ -313,7 +318,7 @@ async function onOwnerAi(m, env) {
 
 // ===== 3D-рендер =====
 async function getModelGroupId(env) {
-  return (await env.SUPPORT_KV.get("model:group")) || MODEL_GROUP_ID;
+  return TEAM_GROUP_ID;
 }
 
 function isOwner(m) {
@@ -328,6 +333,9 @@ function replyTo(m) {
 
 // Гілка (topic) форуму, у якій працює рендер. Порожньо = уся група.
 async function getModelThreadId(env) {
+  // гілка, збережена колись в іншій групі, тут не діє
+  const g = await env.SUPPORT_KV.get("model:group");
+  if (g && g !== TEAM_GROUP_ID) return "";
   return (await env.SUPPORT_KV.get("model:thread")) || "";
 }
 
@@ -344,7 +352,11 @@ async function maybeHandleGroupSetup(m, env) {
     return true;
   }
   if (/^\/setmodelgroup/i.test(text)) {
-    await env.SUPPORT_KV.put("model:group", String(m.chat.id));
+    if (String(m.chat.id) !== TEAM_GROUP_ID) {
+      await say(env, m.chat.id, `⛔ Ця група не дозволена. Бот працює лише в групі команди (ID ${TEAM_GROUP_ID}). Тут він мовчить.`, replyTo(m));
+      return true;
+    }
+    await env.SUPPORT_KV.put("model:group", TEAM_GROUP_ID);
     const thread = threadOf(m);
     if (thread) await env.SUPPORT_KV.put("model:thread", thread);
     else await env.SUPPORT_KV.delete("model:thread");
