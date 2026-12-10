@@ -375,7 +375,7 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
   const errors = [];
   const sendResult = async (path, jpeg, info, how, warnings = []) => {
     let caption = captionFor(path, info) + "\n↖ перспектива · ↗ спереду · ↙ збоку · ↘ згори";
-    if (warnings.length) caption += "\n\n⚠️ " + warnings.slice(0, 4).join("\n⚠️ ");
+    if (warnings.length) caption += "\n\n" + warnings.slice(0, 4).map((w) => (w.startsWith("приховано") ? "ℹ️ " : "⚠️ ") + w).join("\n");
     const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, jpeg, caption.slice(0, 1020), threadOf(m));
     if (sent?.ok) rendered++;
     else errors.push(`${path}: Telegram не прийняв фото (${sent?.description || "?"})`);
@@ -396,7 +396,8 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
     }
     await stage("відправка фото");
     await sendResult(path, res.jpeg, res.info, "у воркері", res.warnings);
-    if (res.warnings?.length) report.error = (report.error ? report.error + "; " : "") + res.warnings.join("; ");
+    const real = (res.warnings || []).filter((w) => !w.startsWith("приховано"));
+    if (real.length) report.error = (report.error ? report.error + "; " : "") + real.join("; ");
   }
 
   // 2) Запасний шлях — браузер, лише для моделей, які воркер не потягнув

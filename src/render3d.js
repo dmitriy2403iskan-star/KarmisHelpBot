@@ -163,6 +163,15 @@ export function viewerHtml(modelPath, mtlPath, opts = {}) {
       } else reject(new Error("unsupported " + ext));
     });
 
+    // колайдери (COL_…, матеріал collider) ховаємо, як у грі
+    const COLL = /^(col|ucx|ubx|ucp|usp|ume)[_.\-]|(^|[_.\-\s])(collider|collision|colliders)([_.\-\s\d]|$)/i;
+    const toRemove = [];
+    object.traverse((o) => {
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      if (COLL.test(o.name || "") || (o.isMesh && mats.length && mats.every((m) => COLL.test(m.name || "")))) toRemove.push(o);
+    });
+    for (const o of toRemove) o.removeFromParent();
+
     let tris = 0, verts = 0, meshes = 0;
     const mats = new Set(), texs = new Set();
     object.traverse((o) => {

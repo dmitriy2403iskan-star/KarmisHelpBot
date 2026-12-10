@@ -13,6 +13,13 @@ import jpeg from "jpeg-js";
 
 export class NeedBrowserError extends Error {}
 
+// Колайдери (невидимі в грі об'єкти для фізики) — не малюємо, як і Unity.
+// COL_/UCX_/UBX_/UCP_/USP_ — поширені префікси, плюс слова collider/collision у назві.
+var COLLIDER_NAME = /^(col|ucx|ubx|ucp|usp|ume)[_.\-]|(^|[_.\-\s])(collider|collision|colliders)([_.\-\s\d]|$)/i;
+export function isColliderName(name) {
+  return !!name && COLLIDER_NAME.test(String(name));
+}
+
 var W = 1200, H = 900;           // підсумкова картинка (2×2 ракурси)
 var VW = W / 2, VH = H / 2;      // один ракурс
 var SS = 2;                      // суперсемплінг (згладжування країв)
@@ -383,8 +390,15 @@ function parseGltf(path, bytes, files, loadTex, warnings) {
 
   const meshes = [];
   let materialsUsed = new Set();
+  let hidden = 0;
   const visit = (ni, parent) => {
     const node = json.nodes[ni];
+    if (isColliderName(node.name) || (node.mesh != null && isColliderName(json.meshes[node.mesh].name))) {
+      // рахуємо всі меші в прихованій гілці (буває спільний вузол «Colliders» з дітьми)
+      const count = (i) => (json.nodes[i].mesh != null ? 1 : 0) + (json.nodes[i].children || []).reduce((a, c) => a + count(c), 0);
+      hidden += Math.max(1, count(ni));
+      return;
+    }
     const local = node.matrix ? Float64Array.from(node.matrix) : mat4FromTRS(node.translation, node.rotation, node.scale);
     const world = mat4Mul(parent, local);
     if (node.mesh != null) {
@@ -393,6 +407,7 @@ function parseGltf(path, bytes, files, loadTex, warnings) {
       for (const prim of json.meshes[node.mesh].primitives) {
         const mode = prim.mode ?? 4;
         if (mode < 4) continue; // точки/лінії не малюємо
+        if (prim.material != null && isColliderName(json.materials[prim.material]?.name)) { hidden++; continue; }
         if (prim.extensions?.KHR_draco_mesh_compression) throw new NeedBrowserError("Draco");
         const P = readAccessor(prim.attributes.POSITION).data;
         const vc = P.length / 3;
@@ -459,7 +474,7 @@ function parseGltf(path, bytes, files, loadTex, warnings) {
   }
   for (const r of roots) visit(r, IDENTITY);
   const texCount = new Set(meshes.filter((m) => m.mat.tex).map((m) => m.mat.texIndex)).size;
-  return { meshes, materials: materialsUsed.size, textures: texCount };
+  return { meshes, materials: materialsUsed.size, textures: texCount, hidden };
 }
 
 // ---------- OBJ (+MTL) ----------
@@ -506,13 +521,15 @@ function parseObj(path, bytes, files, loadTex, warnings) {
   const groups = new Map(); // matName → {pos,uv,nrm} масиви
   let mtl = {};
   let curMat = "";
+  let curObjCollider = false;
+  const hiddenNames = new Set();
   const g = () => {
     if (!groups.has(curMat)) groups.set(curMat, { pos: [], uv: [], nrm: [], hasUv: false, hasN: false });
     return groups.get(curMat);
   };
   for (const line of text.split(/\r?\n/)) {
     const c0 = line.charCodeAt(0);
-    if (c0 !== 118 && c0 !== 102 && c0 !== 117 && c0 !== 109) continue; // v f u m
+    if (c0 !== 118 && c0 !== 102 && c0 !== 117 && c0 !== 109 && c0 !== 111 && c0 !== 103) continue; // v f u m o g
     const t = line.trim().split(/\s+/);
     if (t[0] === "v") P.push(+t[1], +t[2], +t[3]);
     else if (t[0] === "vt") T.push(+t[1], +(t[2] || 0));
@@ -523,7 +540,13 @@ function parseObj(path, bytes, files, loadTex, warnings) {
       if (f) mtl = Object.assign(mtl, parseMtl(new TextDecoder().decode(f), path, files, loadTex));
       else warnings.push(`файл матеріалів «${name}» не знайдено — надішли .zip разом із .mtl і текстурами`);
     } else if (t[0] === "usemtl") curMat = t.slice(1).join(" ");
+    else if (t[0] === "o" || t[0] === "g") {
+      const nm = t.slice(1).join(" ");
+      if (t[0] === "o" || nm) curObjCollider = isColliderName(nm);
+      if (curObjCollider) hiddenNames.add(nm);
+    }
     else if (t[0] === "f") {
+      if (curObjCollider || isColliderName(curMat)) { if (isColliderName(curMat)) hiddenNames.add("mtl:" + curMat); continue; }
       const vs = t.slice(1).map((s) => {
         const [a, b, c] = s.split("/");
         const fix = (v, len) => { const n = parseInt(v, 10); return n < 0 ? len + n : n - 1; };
@@ -555,7 +578,7 @@ function parseObj(path, bytes, files, loadTex, warnings) {
   }
   if (meshes.some((m) => m.nrm)) for (const m of meshes) if (m.nrm) normalizeArr(m.nrm);
   const texCount = new Set(meshes.filter((m) => m.mat.tex).map((m) => m.mat.texName)).size;
-  return { meshes, materials: usedMats.size || 1, textures: texCount };
+  return { meshes, materials: usedMats.size || 1, textures: texCount, hidden: hiddenNames.size };
 }
 
 function normalizeArr(a) {
@@ -792,7 +815,8 @@ export function softRender(path, files) {
     : null;
   if (!model) throw new Error("непідтримуваний формат " + ext);
   const meshes = model.meshes.filter((m) => m.idx.length >= 3);
-  if (!meshes.length) throw new Error("у файлі немає геометрії (mesh)");
+  if (!meshes.length) throw new Error(model.hidden ? "у файлі лише колайдери — видимої геометрії немає" : "у файлі немає геометрії (mesh)");
+  if (model.hidden) warnings.unshift(`приховано колайдерів: ${model.hidden} (COL_/collider — як у грі)`);
 
   let tris = 0, verts = 0;
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
