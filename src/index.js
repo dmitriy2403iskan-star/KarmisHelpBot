@@ -66,10 +66,13 @@ var CONFIG = {
     "   /ai bans — бан-лист, /ai unban ID або @username, /ai ban ID. Ліміт: " + AI_DAILY_LIMIT + " запитів/добу.\n" +
     "   /ai words add слово — додати своє слово теми, /ai words — список.\n" +
     "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n\n" +
-    "🛠 Менеджер (керівник розробки):\n" +
-    "• /setmanager — Reply-єм на повідомлення людини в групі команди (або /setmanager ID тут).\n" +
-    "• /manager — хто зараз менеджер · /unsetmanager — зняти.\n" +
-    "• Менеджер: Нолик без лімітів, /ai give info, ТЗ і реєстр, модерація Нолика. Без налаштувань, промо і розсилок.\n\n" +
+    "👥 Ролі (по одній людині на роль):\n" +
+    "• 🛠 Керівник розробки: /setlead — Reply-єм на повідомлення людини в групі (або /setlead ID тут) · /unsetlead — зняти.\n" +
+    "   Може: Нолик без лімітів, /ai give info, ТЗ і реєстр, «дай модельки…», гілки, модерація Нолика.\n" +
+    "• 🤝 Зам власника: /setdeputy (Reply або ID) · /unsetdeputy — зняти.\n" +
+    "   Може все, що керівник, + налаштування груп і гілок, заміна/скидання бази, модель і вимкнення Нолика, /tz clear, /digest on|off|now, призначати/знімати керівника.\n" +
+    "   Не може: промо, розсилки, звернення користувачів, призначати зама.\n" +
+    "• /roles — хто зараз на ролях. Старі /setmanager, /unsetmanager теж працюють (= керівник).\n\n" +
     "☀️ Ранкове зведення (щодня ≈08:00 за Києвом):\n" +
     "• /setdigest — надіслати В ГІЛЦІ, куди слати зведення (інакше — у гілку ТЗ).\n" +
     "• /digest — подивитися зараз · /digest today — за сьогодні · /digest now — надіслати в групу · /digest off|on.\n" +
@@ -208,9 +211,11 @@ async function handle(update, env, ctx) {
     return onAdminTop(m, env);
   }
   if (m.chat.type !== "private") return;
-  // менеджер у особистих: робочі команди, решта — як у звичайного користувача
-  if (await isManager(m, env)) {
-    if (/^\/(help|manager)(@\w+)?$/i.test((m.text || "").trim())) return say(env, m.chat.id, MANAGER_HELP);
+  // зам / керівник розробки в особистих: робочі команди, решта — як у звичайного користувача
+  if (await isStaff(m, env)) {
+    if (/^\/(help|start|manager|lead|deputy|roles)(@\w+)?$/i.test((m.text || "").trim()))
+      return say(env, m.chat.id, (await isDeputy(m, env)) ? DEPUTY_HELP : MANAGER_HELP);
+    if (await handleManagerCommands(m, env)) return;
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
     if (await handleDigestCommands(m, env)) return;
@@ -360,8 +365,8 @@ async function onOwnerAi(m, env) {
 
   const arg = ((cmd ? cmd[1] : "give info " + (legacy[1] || "")) || "").trim();
   let r;
-  if (!isOwner(m) && /^(set\s*info|(reset|clear)\s*info|model\b|on$|off$)/i.test(arg)) {
-    await sayX("⛔ Це може тільки власник.");
+  if (!(await isBoss(m, env)) && /^(set\s*info|(reset|clear)\s*info|model\b|on$|off$)/i.test(arg)) {
+    await sayX("⛔ Це може тільки власник або зам.");
     return true;
   }
   if ((r = /^(?:give\s*info|add\s*info|info\s*add|дай\s*инфо|додай)(?:\s+([\s\S]*))?$/i.exec(arg))) {
@@ -658,7 +663,7 @@ async function handleDigestCommands(m, env) {
   if (!c || !(await isStaff(m, env))) return false;
   const ex = m.chat.type === "private" ? {} : replyTo(m);
   const arg = (c[1] || "").toLowerCase();
-  if ((arg === "on" || arg === "off" || arg === "now") && !isOwner(m)) { await say(env, m.chat.id, "⛔ Це може тільки власник.", ex); return true; }
+  if ((arg === "on" || arg === "off" || arg === "now") && !(await isBoss(m, env))) { await say(env, m.chat.id, "⛔ Це може тільки власник або зам.", ex); return true; }
   if (arg === "off") { await env.SUPPORT_KV.put("digest:off", "1"); await say(env, m.chat.id, "⏸ Ранкове зведення вимкнено. /digest on — увімкнути.", ex); return true; }
   if (arg === "on") { await env.SUPPORT_KV.delete("digest:off"); await say(env, m.chat.id, "✅ Ранкове зведення увімкнено (щодня ≈08:00 за Києвом).", ex); return true; }
   if (arg === "now") { await sendDigest(env, true); await say(env, m.chat.id, "✅ Надіслав зведення в групу.", ex); return true; }
@@ -782,7 +787,7 @@ async function handleTzCommands(m, env) {
     return true;
   }
   if (/^clear$/i.test(arg)) {
-    if (!isOwner(m)) { await sayX("⛔ Очистити ТЗ може тільки власник."); return true; }
+    if (!(await isBoss(m, env))) { await sayX("⛔ Очистити ТЗ може тільки власник або зам."); return true; }
     await saveTz(env, { items: [] }); await sayX("🗑 ТЗ очищено."); return true;
   }
   await sayX("Команди ТЗ: /tz · /tz set [текст або файл] · /tz add … · /tz done N [файл] · /tz undo N · /tz del N · /tz post · /tz clear");
@@ -798,22 +803,34 @@ function isOwner(m) {
   return String(m?.from?.id) === ADMIN_CHAT_ID;
 }
 
-// ===== Ролі: власник і менеджер (керівник розробки) =====
-async function getManager(env) {
-  try { return JSON.parse(await env.SUPPORT_KV.get("role:manager")); } catch { return null; }
+// ===== Ролі: власник, зам власника, керівник розробки =====
+// керівник розробки зберігається під старим ключем role:manager (сумісність)
+var ROLES = {
+  lead: { key: "role:manager", title: "керівник розробки", icon: "🛠" },
+  deputy: { key: "role:deputy", title: "зам власника", icon: "🤝" }
+};
+async function getRole(env, role) {
+  try { return JSON.parse(await env.SUPPORT_KV.get(ROLES[role].key)); } catch { return null; }
 }
-async function isManager(m, env) {
-  if (m._mgr !== undefined) return m._mgr;
-  const mg = await getManager(env);
-  m._mgr = !!(mg && m?.from?.id && String(mg.id) === String(m.from.id));
-  return m._mgr;
+async function getManager(env) { return getRole(env, "lead"); }
+async function hasRole(m, env, role) {
+  m._roles = m._roles || {};
+  if (m._roles[role] !== undefined) return m._roles[role];
+  const r = await getRole(env, role);
+  return (m._roles[role] = !!(r && m?.from?.id && String(r.id) === String(m.from.id)));
 }
-// власник або менеджер — без лімітів, попереджень, керують Ноликом/ТЗ/реєстром
+async function isManager(m, env) { return hasRole(m, env, "lead"); }
+async function isDeputy(m, env) { return hasRole(m, env, "deputy"); }
+// власник або зам — «старші» права (налаштування, вимкнення Нолика, керівник)
+async function isBoss(m, env) {
+  return isOwner(m) || (await isDeputy(m, env));
+}
+// власник, зам або керівник — без лімітів, попереджень, керують Ноликом/ТЗ/реєстром
 async function isStaff(m, env) {
-  return isOwner(m) || (await isManager(m, env));
+  return isOwner(m) || (await isDeputy(m, env)) || (await isManager(m, env));
 }
 
-var MANAGER_HELP = "🛠 Ти — менеджер / керівник розробки No Longer Watching.\n\n" +
+var MANAGER_HELP = "🛠 Ти — керівник розробки No Longer Watching.\n\n" +
   "🤖 Нолик (у групі команди і тут, в особистих):\n" +
   "• «нолик питання» або /ai питання — без лімітів і попереджень.\n" +
   "• /ai give info текст — дописати інформацію про проєкт (довгий текст: /ai give info → повідомлення → /ai done).\n" +
@@ -828,7 +845,15 @@ var MANAGER_HELP = "🛠 Ти — менеджер / керівник розро
   "• На питання «що це за модель?» після рендеру можеш відповідати й ти.\n" +
   "• /digest — ранкове зведення зараз (/digest today — за сьогодні).\n" +
   "• /topics — гілки групи · /topic опис текст (у гілці) — змінити опис.\n\n" +
-  "Тільки власник: налаштування груп і гілок, заміна/скидання бази знань, модель AI, вимкнення Нолика, промо, розсилки, менеджер.";
+  "Тільки власник або зам: налаштування груп і гілок, заміна/скидання бази знань, модель AI, вимкнення Нолика, призначення ролей. Тільки власник: промо, розсилки.";
+
+var DEPUTY_HELP = MANAGER_HELP.replace("🛠 Ти — керівник розробки No Longer Watching.", "🤝 Ти — зам власника No Longer Watching.").split("\n\nТільки власник або зам:")[0] +
+  "\n\n🤝 Права зама (понад керівника):\n" +
+  "• /ai set info текст — замінити всю базу · /ai reset info · /ai model … · /ai off|on.\n" +
+  "• /tz clear · /digest on|off|now.\n" +
+  "• У групі команди: /settz, /setdigest, /setmodelgroup (у потрібній гілці), /chatid, /modelstatus.\n" +
+  "• /setlead — Reply на повідомлення людини в групі (або /setlead ID) · /unsetlead · /roles.\n\n" +
+  "Тільки власник: промо, розсилки, звернення користувачів, призначення зама.";
 
 function realReplyTarget(m) {
   const r = m.reply_to_message;
@@ -839,42 +864,61 @@ function realReplyTarget(m) {
   return r.from;
 }
 
-async function setManager(env, u) {
+async function setRole(env, role, u) {
   const info = { id: String(u.id), name: [u.first_name, u.last_name].filter(Boolean).join(" ") || "—", username: u.username || null, at: Date.now() };
-  await env.SUPPORT_KV.put("role:manager", JSON.stringify(info));
+  await env.SUPPORT_KV.put(ROLES[role].key, JSON.stringify(info));
+  // одна людина — одна роль
+  for (const other of Object.keys(ROLES)) {
+    if (other === role) continue;
+    const o = await getRole(env, other);
+    if (o && String(o.id) === info.id) await env.SUPPORT_KV.delete(ROLES[other].key);
+  }
   return info;
 }
 function managerLabel(mg) {
   return mg ? `${mg.name}${mg.username ? " @" + mg.username : ""} (ID ${mg.id})` : "не призначено";
 }
+async function rolesText(env) {
+  const [d, l] = await Promise.all([getRole(env, "deputy"), getRole(env, "lead")]);
+  return `👥 Ролі No Longer Watching\n\n👑 Власник: ID ${ADMIN_CHAT_ID}\n🤝 Зам власника: ${managerLabel(d)}\n🛠 Керівник розробки: ${managerLabel(l)}`;
+}
 
-// /setmanager, /unsetmanager, /manager — тільки власник
+// Ролі: /setlead /unsetlead /setdeputy /unsetdeputy /roles (+ старі /setmanager, /set manager, /unset manager)
+// Зама призначає тільки власник; керівника — власник або зам.
+var ROLE_CMD_RE = /^\/(?:(set|unset|remove|del|зняти|снять)[\s_]?(manager|lead|dev|deputy|zam|керівник\S*|руководител\S*|зам\S*|заступник\S*)|(manager|lead|deputy|zam|roles|team))(?:@\w+)?(?:\s+(\S+))?\s*$/i;
 async function handleManagerCommands(m, env) {
   const text = (m.text || "").trim();
-  const c = /^\/(?:(set)[\s_]?manager|(unset|remove|del)[\s_]?manager|(manager))(?:@\w+)?(?:\s+(\S+))?\s*$/i.exec(text);
-  if (!c || !isOwner(m)) return false;
+  const c = ROLE_CMD_RE.exec(text);
+  if (!c || !(await isStaff(m, env))) return false;
   const ex = m.chat.type === "private" ? {} : replyTo(m);
-  if (c[3]) { await say(env, m.chat.id, "🛠 Менеджер / керівник розробки: " + managerLabel(await getManager(env)), ex); return true; }
-  if (c[2]) {
-    const old = await getManager(env);
-    await env.SUPPORT_KV.delete("role:manager");
-    await say(env, m.chat.id, old ? `✅ ${managerLabel(old)} більше не менеджер.` : "Менеджера й так не було.", ex);
+  const sayX = (t) => say(env, m.chat.id, t, ex);
+  if (c[3]) { await sayX(await rolesText(env)); return true; }
+  const role = /^(deputy|zam|зам|заступ)/i.test(c[2]) ? "deputy" : "lead";
+  const R = ROLES[role];
+  const can = role === "deputy" ? isOwner(m) : await isBoss(m, env);
+  if (!can) { await sayX(role === "deputy" ? "⛔ Зама призначає і знімає тільки власник." : "⛔ Керівника призначає і знімає власник або зам."); return true; }
+  if (!/^set$/i.test(c[1])) {
+    const old = await getRole(env, role);
+    await env.SUPPORT_KV.delete(R.key);
+    await sayX(old ? `✅ ${managerLabel(old)} більше не ${R.title}.` : `${R.title[0].toUpperCase() + R.title.slice(1)} й так не було.`);
+    if (old) await say(env, old.id, `ℹ️ Тебе знято з ролі «${R.title}» у боті No Longer Watching.`);
     return true;
   }
-  // set: Reply на повідомлення людини або /setmanager ID
+  // set: Reply на повідомлення людини або /setlead ID
   let u = realReplyTarget(m);
   if (!u && c[4] && /^\d+$/.test(c[4])) {
     const users = await getUsersList(env);
     const known = users[c[4]] || {};
     u = { id: c[4], first_name: known.name || "", username: known.username || null };
   }
-  if (!u) { await say(env, m.chat.id, "Відповідай (Reply) командою /setmanager на повідомлення людини або напиши /setmanager ID.", ex); return true; }
-  if (String(u.id) === ADMIN_CHAT_ID) { await say(env, m.chat.id, "Ти й так власник 🙂", ex); return true; }
-  const info = await setManager(env, u);
+  const cmdName = role === "deputy" ? "/setdeputy" : "/setlead";
+  if (!u) { await sayX(`Відповідай (Reply) командою ${cmdName} на повідомлення людини в групі або напиши ${cmdName} ID.`); return true; }
+  if (String(u.id) === ADMIN_CHAT_ID) { await sayX("Це власник 🙂"); return true; }
+  const info = await setRole(env, role, u);
   await activate(env, info.id);
   await unbanUser(env, info.id);
-  await say(env, m.chat.id, `✅ ${managerLabel(info)} — тепер менеджер / керівник розробки.\nКоманди — в особистих повідомленнях бота: /help`, ex);
-  await say(env, info.id, MANAGER_HELP); // якщо людина ще не запускала бота — не дійде, це нормально
+  await sayX(`✅ ${managerLabel(info)} — тепер ${R.icon} ${R.title}.\nКоманди — в особистих повідомленнях бота: /help`);
+  await say(env, info.id, role === "deputy" ? DEPUTY_HELP : MANAGER_HELP); // якщо людина ще не запускала бота — не дійде
   return true;
 }
 
@@ -934,7 +978,8 @@ function threadOf(m) {
 // Команди, які працюють у будь-якій групі (лише від власника) — щоб налаштувати рендер-групу
 async function maybeHandleGroupSetup(m, env) {
   const text = (m.text || "").trim();
-  if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus|settz|setdigest)(@\w+)?(\s|$)/i.test(text)) return false;
+  if (!/^\/(setmodelgroup|chatid|modelstatus|settz|setdigest)(@\w+)?(\s|$)/i.test(text)) return false;
+  if (!isOwner(m) && !(String(m.chat.id) === TEAM_GROUP_ID && (await isDeputy(m, env)))) return false;
   // У чужих групах — повна тиша: нічого не пишемо і не показуємо жодних ID
   if (String(m.chat.id) !== TEAM_GROUP_ID) return true;
   if (/^\/chatid/i.test(text)) {
