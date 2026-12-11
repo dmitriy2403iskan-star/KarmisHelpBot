@@ -18,7 +18,7 @@ import {
 } from "./render3d.js";
 import { softRender, NeedBrowserError } from "./softrender.js";
 import {
-  getRegistry, saveRegistry, getTz, saveTz, parseTz, formatTz, tzProgress, chunks,
+  getRegistry, saveRegistry, getTz, saveTz, parseTz, formatTz, tzProgress, chunks, srcOf, findModels,
   registerRendered, saveAsk, getAsk, dropAsk, matchTz, modelKey, withStrike, baseName
 } from "./models.js";
 import { checkModel, formatCheck, aiAdvice, scanTextureText, finalizeCheck } from "./modelcheck.js";
@@ -80,7 +80,8 @@ var CONFIG = {
     "• /settz — надіслати В ГІЛЦІ, куди публікувати оновлене ТЗ.\n" +
     "• /tz — показати ТЗ · /tz post — опублікувати · /tz done N, /tz undo N, /tz add …, /tz del N.\n" +
     "• /models — скільки моделей і які · /models add Назва1, Назва2 — додати вже наявні вручну.\n" +
-    "• Старі моделі: перешли боту сюди повідомлення з файлами з гілки 3D — додам у реєстр.\n" +
+    "• Старі моделі: перешли боту сюди повідомлення з файлами з гілки 3D — додам у реєстр і запам'ятаю файл.\n" +
+    "• «Дай модельки каски і стола» — просто текстом тут: знайду (AI розуміє опис) і надішлю файли, як їх кидали (zip/glb).\n" +
     "• У ТЗ готові пункти позначай хрестиком ❌/✖/[x] або закресленням — я їх зарахую.\n\n" +
     "🗂 Гілки групи (Нолик знає, що де лежить, і дає посилання):\n" +
     "• Бот сам запам'ятовує назви гілок, коли в них пишуть. /topic у гілці — додати її одразу.\n" +
@@ -201,6 +202,7 @@ async function handle(update, env, ctx) {
     if (await handleTzCommands(m, env)) return;
     if (await handleDigestCommands(m, env)) return;
     if (await handleTopicCommands(m, env)) return;
+    if (await handleModelRequest(m, env)) return;
     if (await onOwnerAi(m, env)) return;
     if (m.reply_to_message) return onAdmin(m, env);
     return onAdminTop(m, env);
@@ -213,6 +215,7 @@ async function handle(update, env, ctx) {
     if (await handleTzCommands(m, env)) return;
     if (await handleDigestCommands(m, env)) return;
     if (await handleTopicCommands(m, env)) return;
+    if (await handleModelRequest(m, env)) return;
     if (await onOwnerAi(m, env)) return;
   }
   return onUser(m, env);
@@ -568,17 +571,70 @@ async function handleForwardedModel(m, env) {
     }
   }
   const reg = await getRegistry(env);
-  const added = [];
+  const added = [], linked = [];
+  const src = srcOf(doc, m);
   for (const name of names) {
     const key = modelKey(name);
-    if (!key || reg.some((x) => x.key === key)) continue;
-    reg.push({ key, file: name, author, authorId: u?.id || null, at: (m.forward_date || o.date || 0) * 1000 || Date.now(), tris: null, desc: "", tz: null, forwarded: true });
+    if (!key) continue;
+    const e = reg.find((x) => x.key === key);
+    if (e) { if (!e.src) { e.src = src; linked.push(name); } continue; }
+    reg.push({ key, file: name, author, authorId: u?.id || null, at: (m.forward_date || o.date || 0) * 1000 || Date.now(), tris: null, desc: "", tz: null, forwarded: true, src });
     added.push(name);
   }
   await saveRegistry(env, reg);
   await say(env, m.chat.id, added.length
     ? `➕ У реєстр: ${added.join(", ")}${author ? " (" + author + ")" : ""}. Моделей: ${reg.length}.`
+    : linked.length ? `📎 Запам'ятав файл для: ${linked.join(", ")} — тепер можу його надіслати на прохання.`
     : `Вже є в реєстрі. Моделей: ${reg.length}.`, { reply_to_message_id: m.message_id });
+  return true;
+}
+
+// ===== «Дай мені модельки …» в особистих (власник / менеджер) =====
+var GIVE_RE = /^\s*(?:(?:нолик|нолік|nolik)[\s,.:!—–-]*)?(?:(?:будь ласка|пожалуйста|плиз|слухай|слушай)[\s,]+)?(дай|дайте|давай|скинь|скиньте|скинути|кинь|киньте|пришли|пришлите|присылай|надішли|надішліть|надсилай|відправ|відправте|отправь|отправьте|вышли|вишли|give|send)(?![\p{L}])\s*(?:(?:мені|мне|me|будь ласка|пожалуйста|плиз|ще|еще|ещё)[\s,]+)*([\s\S]*)$/iu;
+var MODEL_WORD_RE = /модел|модельк|зип|zip|glb|gltf|fbx|obj\b|архів|архив|файл|3d|3д/i;
+
+async function handleModelRequest(m, env) {
+  if (m.chat.type !== "private" || !m.text || m.reply_to_message) return false;
+  if (await env.SUPPORT_KV.get("ai:collect:" + m.from.id)) return false; // іде збір тексту для бази/ТЗ
+  const g = GIVE_RE.exec(m.text);
+  if (!g || !(await isStaff(m, env))) return false;
+  const request = g[2].trim();
+  const explicit = MODEL_WORD_RE.test(m.text) || /^\s*(?:нолик|нолік|nolik)/i.test(m.text);
+  if (!request) {
+    if (!explicit) return false;
+    await say(env, m.chat.id, "Які саме? Напиши, наприклад: «дай модельки каски і стола».", { reply_to_message_id: m.message_id });
+    return true;
+  }
+  await api(env, "sendChatAction", { chat_id: m.chat.id, action: "upload_document" });
+  const { hits, missing } = await findModels(env, request);
+  if (!hits.length && !explicit) return false; // схоже, це не прохання про моделі
+  if (!hits.length) {
+    await say(env, m.chat.id, `🔎 Таких моделей у реєстрі немає${missing.length ? ": " + missing.join(", ") : ""}.\nСписок: /models`, { reply_to_message_id: m.message_id });
+    return true;
+  }
+  // один файл (zip) може містити кілька моделей — надсилаємо кожен файл один раз
+  const files = new Map();
+  const noFile = [];
+  for (const e of hits) {
+    if (!e.src?.file_id) { noFile.push(e.file); continue; }
+    const f = files.get(e.src.file_id) || { src: e.src, models: [] };
+    f.models.push(e);
+    files.set(e.src.file_id, f);
+  }
+  let sent = 0;
+  const failed = [];
+  for (const f of [...files.values()].slice(0, 20)) {
+    const cap = "📦 " + f.models.map((e) => e.file + (e.desc ? " — " + e.desc : "") + (e.author ? " (" + e.author + ")" : "")).join("\n📦 ");
+    const r = await api(env, "sendDocument", { chat_id: m.chat.id, document: f.src.file_id, caption: cap.slice(0, 1000) });
+    if (r?.ok) sent++;
+    else failed.push(f.src.name || f.models[0].file);
+  }
+  const notes = [];
+  if (files.size > 20) notes.push(`Надіслав перші 20 файлів із ${files.size}. Уточни запит, щоб отримати решту.`);
+  if (noFile.length) notes.push(`📭 Є в реєстрі, але файлу в мене немає: ${noFile.join(", ")}.\nПерешли мені ці повідомлення з гілки 3D — запам'ятаю файл.`);
+  if (failed.length) notes.push(`⚠️ Telegram не дав надіслати: ${failed.join(", ")}.`);
+  if (missing.length) notes.push(`🔎 Не знайшов: ${missing.join(", ")}.`);
+  if (notes.length || !sent) await say(env, m.chat.id, notes.join("\n\n") || "Нічого не надіслав.");
   return true;
 }
 
@@ -768,6 +824,7 @@ var MANAGER_HELP = "🛠 Ти — менеджер / керівник розро
   "• /tz add … · /tz done N [файл] · /tz undo N · /tz del N · /tz post.\n" +
   "• /models · /models add Назва1, Назва2 · /models del Назва.\n" +
   "• Перешли сюди старі повідомлення з моделями з гілки 3D — додам у реєстр.\n" +
+  "• «Дай модельки каски і стола» — просто текстом: знайду й надішлю файли.\n" +
   "• На питання «що це за модель?» після рендеру можеш відповідати й ти.\n" +
   "• /digest — ранкове зведення зараз (/digest today — за сьогодні).\n" +
   "• /topics — гілки групи · /topic опис текст (у гілці) — змінити опис.\n\n" +
