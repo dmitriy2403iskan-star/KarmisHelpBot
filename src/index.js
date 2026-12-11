@@ -63,6 +63,10 @@ var CONFIG = {
     "   /ai bans — бан-лист, /ai unban ID або @username, /ai ban ID. Ліміт: " + AI_DAILY_LIMIT + " запитів/добу.\n" +
     "   /ai words add слово — додати своє слово теми, /ai words — список.\n" +
     "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n\n" +
+    "🛠 Менеджер (керівник розробки):\n" +
+    "• /setmanager — Reply-єм на повідомлення людини в групі команди (або /setmanager ID тут).\n" +
+    "• /manager — хто зараз менеджер · /unsetmanager — зняти.\n" +
+    "• Менеджер: Нолик без лімітів, /ai give info, ТЗ і реєстр, модерація Нолика. Без налаштувань, промо і розсилок.\n\n" +
     "📋 Реєстр моделей і ТЗ:\n" +
     "• Кожна модель після рендеру в гілці 3D потрапляє в реєстр; бот питає автора, що це, і зіставляє з ТЗ.\n" +
     "• /tz set — завантажити ТЗ (текстом, файлом .txt/.md або кількома повідомленнями → /tz done).\n" +
@@ -146,6 +150,7 @@ async function handle(update, env, ctx) {
 
   if (m.chat.type === "group" || m.chat.type === "supergroup") {
     if (await maybeHandleGroupSetup(m, env)) return;
+    if (String(m.chat.id) === TEAM_GROUP_ID && (await handleManagerCommands(m, env))) return;
     // Групу команди обробляємо окремо; в інших групах бот (і Нолик) мовчить
     if (String(m.chat.id) === TEAM_GROUP_ID) {
       // відповідь автора на «що це за модель?» → реєстр + ТЗ
@@ -155,7 +160,7 @@ async function handle(update, env, ctx) {
       }
       if (await handleTzCommands(m, env)) return;
       // команди власника /ai … (ping, status, give info…) працюють і тут
-      if (isOwner(m) && /^\/(ai|nolik|aigiveinfo)(@\w+)?(\s|$)/i.test((m.text || m.caption || "").trim()) && (await onOwnerAi(m, env))) return;
+      if (/^\/(ai|nolik|aigiveinfo)(@\w+)?(\s|$)/i.test((m.text || m.caption || "").trim()) && (await isStaff(m, env)) && (await onOwnerAi(m, env))) return;
       // Нолик відповідає в будь-якій гілці групи команди
       const q = await nolikQuestion(m, env);
       if (q !== null) return replyNolik(m, env, q);
@@ -176,6 +181,7 @@ async function handle(update, env, ctx) {
   }
 
   if (String(m.chat.id) === ADMIN_CHAT_ID) {
+    if (await handleManagerCommands(m, env)) return;
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
@@ -183,6 +189,13 @@ async function handle(update, env, ctx) {
     return onAdminTop(m, env);
   }
   if (m.chat.type !== "private") return;
+  // менеджер у особистих: робочі команди, решта — як у звичайного користувача
+  if (await isManager(m, env)) {
+    if (/^\/(help|manager)(@\w+)?$/i.test((m.text || "").trim())) return say(env, m.chat.id, MANAGER_HELP);
+    if (await handleForwardedModel(m, env)) return;
+    if (await handleTzCommands(m, env)) return;
+    if (await onOwnerAi(m, env)) return;
+  }
   return onUser(m, env);
 }
 
@@ -209,10 +222,9 @@ function whoOf(m) {
 }
 
 async function replyNolik(m, env, question) {
-  const owner = isOwner(m);
-  // Жорсткий захист: тільки група команди або особистий чат власника
-  const allowed = String(m.chat.id) === TEAM_GROUP_ID ||
-    (m.chat.type === "private" && owner && String(m.chat.id) === ADMIN_CHAT_ID);
+  const owner = await isStaff(m, env); // власник або менеджер
+  // Жорсткий захист: тільки група команди або особисті власника/менеджера
+  const allowed = String(m.chat.id) === TEAM_GROUP_ID || (m.chat.type === "private" && owner);
   if (!allowed) return;
   if (!owner && !(await isAiEnabled(env))) return; // вимкнено — мовчимо
   if (!owner) {
@@ -293,7 +305,7 @@ async function onOwnerAi(m, env) {
   const inGroup = m.chat.type !== "private";
   const ex = inGroup ? replyTo(m) : {};
   const sayX = (t, e) => say(env, chat, t, e || ex);
-  const collecting = inGroup ? null : await env.SUPPORT_KV.get("ai:collect");
+  const collecting = inGroup ? null : await env.SUPPORT_KV.get("ai:collect:" + m.from.id);
 
   const cmd = AI_CMD_RE.exec(text);
   const legacy = /^\/aigiveinfo(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
@@ -302,7 +314,7 @@ async function onOwnerAi(m, env) {
     // режим збору довгого тексту: усе, що не команда, дописуємо в буфер
     if (collecting && m.text && !m.reply_to_message && !text.startsWith("/") && !NOLIK_RE.test(text)) {
       const buf = (collecting === "1" ? "" : collecting) + (collecting === "1" ? "" : "\n") + withStrike(m.text, m.entities);
-      await env.SUPPORT_KV.put("ai:collect", buf, { expirationTtl: 1800 });
+      await env.SUPPORT_KV.put("ai:collect:" + m.from.id, buf, { expirationTtl: 1800 });
       await sayX(`📥 Принял (${buf.length} симв.). Ещё текст — или /ai done (для ТЗ — /tz done), чтобы сохранить.`, ex);
       return true;
     }
@@ -310,7 +322,7 @@ async function onOwnerAi(m, env) {
       try {
         const t = await readTextDocument(env, m.document);
         const buf = (collecting === "1" ? "" : collecting + "\n") + t;
-        await env.SUPPORT_KV.put("ai:collect", buf, { expirationTtl: 1800 });
+        await env.SUPPORT_KV.put("ai:collect:" + m.from.id, buf, { expirationTtl: 1800 });
         await sayX(`📥 Файл принят (${buf.length} симв.). /ai done (для ТЗ — /tz done) — сохранить.`, ex);
       } catch (e) { await sayX("❌ " + e.message, ex); }
       return true;
@@ -322,6 +334,10 @@ async function onOwnerAi(m, env) {
 
   const arg = ((cmd ? cmd[1] : "give info " + (legacy[1] || "")) || "").trim();
   let r;
+  if (!isOwner(m) && /^(set\s*info|(reset|clear)\s*info|model\b|on$|off$)/i.test(arg)) {
+    await sayX("⛔ Це може тільки власник.");
+    return true;
+  }
   if ((r = /^(?:give\s*info|add\s*info|info\s*add|дай\s*инфо|додай)(?:\s+([\s\S]*))?$/i.exec(arg))) {
     if (m.document) {
       try { await addKnowledge(env, chat, await readTextDocument(env, m.document), false, ex); }
@@ -340,7 +356,7 @@ async function onOwnerAi(m, env) {
       return true;
     }
     if (!piece) {
-      await env.SUPPORT_KV.put("ai:collect", "1", { expirationTtl: 1800 });
+      await env.SUPPORT_KV.put("ai:collect:" + m.from.id, "1", { expirationTtl: 1800 });
       await sayX("📝 Жду текст для Нолика. Отправляй сообщения или файл .txt/.md — длинный текст Telegram сам разобьёт на части, это ок.\n\nКогда всё — /ai done. Отмена — /ai cancel.", ex);
       return true;
     }
@@ -348,14 +364,14 @@ async function onOwnerAi(m, env) {
     return true;
   }
   if (/^done$/i.test(arg)) {
-    const target = await env.SUPPORT_KV.get("collect:target");
-    await Promise.all([env.SUPPORT_KV.delete("ai:collect"), env.SUPPORT_KV.delete("collect:target")]);
+    const target = await env.SUPPORT_KV.get("collect:target:" + m.from.id);
+    await Promise.all([env.SUPPORT_KV.delete("ai:collect:" + m.from.id), env.SUPPORT_KV.delete("collect:target:" + m.from.id)]);
     if (!collecting || collecting === "1") { await sayX("Нечего сохранять — текст не получен."); return true; }
     if (target === "tz") { await setTzFromText(env, chat, collecting); return true; }
     await addKnowledge(env, chat, collecting, false, ex);
     return true;
   }
-  if (/^cancel$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:collect"); await sayX("Отменено.", ex); return true; }
+  if (/^cancel$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:collect:" + m.from.id); await sayX("Отменено.", ex); return true; }
   if ((r = /^set\s*info(?:\s+([\s\S]*))?$/i.exec(arg))) {
     if (m.document) {
       try { await addKnowledge(env, chat, await readTextDocument(env, m.document), true, ex); }
@@ -459,7 +475,7 @@ async function postTzUpdate(env, headline) {
 }
 
 async function handleAskReply(m, env, ask) {
-  if (ask.authorId && String(m.from.id) !== String(ask.authorId) && !isOwner(m)) return; // відповідає лише автор або власник
+  if (ask.authorId && String(m.from.id) !== String(ask.authorId) && !(await isStaff(m, env))) return; // автор, власник або менеджер
   const desc = m.text.trim().slice(0, 300);
   const reg = await getRegistry(env);
   const e = reg.find((x) => x.key === ask.key);
@@ -550,7 +566,7 @@ async function handleTzCommands(m, env) {
   const chat = m.chat.id;
   const ex = m.chat.type === "private" ? {} : replyTo(m);
   const sayX = (t) => say(env, chat, t, ex);
-  const owner = isOwner(m);
+  const owner = await isStaff(m, env); // власник або менеджер
   const cmd = c[1].toLowerCase();
   const arg = (c[2] || "").trim();
   let r;
@@ -600,8 +616,8 @@ async function handleTzCommands(m, env) {
     } catch (e) { await sayX("❌ " + e.message); return true; }
     if (!src) {
       if (m.chat.type !== "private") { await sayX("Список ТЗ завантажуй в особистих повідомленнях бота: /tz set"); return true; }
-      await env.SUPPORT_KV.put("ai:collect", "1", { expirationTtl: 1800 });
-      await env.SUPPORT_KV.put("collect:target", "tz", { expirationTtl: 1800 });
+      await env.SUPPORT_KV.put("ai:collect:" + m.from.id, "1", { expirationTtl: 1800 });
+      await env.SUPPORT_KV.put("collect:target:" + m.from.id, "tz", { expirationTtl: 1800 });
       await sayX("📝 Чекаю список ТЗ: надсилай повідомлення або файл .txt/.md. Кожна модель — окремим рядком, розділи — рядком із «:» в кінці.\nКоли все — /tz done. Скасувати — /ai cancel.");
       return true;
     }
@@ -609,8 +625,8 @@ async function handleTzCommands(m, env) {
     return true;
   }
   if (/^done$/i.test(arg)) { // кінець збору тексту
-    const buf = await env.SUPPORT_KV.get("ai:collect");
-    await Promise.all([env.SUPPORT_KV.delete("ai:collect"), env.SUPPORT_KV.delete("collect:target")]);
+    const buf = await env.SUPPORT_KV.get("ai:collect:" + m.from.id);
+    await Promise.all([env.SUPPORT_KV.delete("ai:collect:" + m.from.id), env.SUPPORT_KV.delete("collect:target:" + m.from.id)]);
     if (!buf || buf === "1") { await sayX("Нічого зберігати — текст не отримано."); return true; }
     await setTzFromText(env, chat, buf);
     return true;
@@ -641,7 +657,10 @@ async function handleTzCommands(m, env) {
     await sayX(ok ? "✅ Опубліковано в гілку ТЗ." : "Гілку ТЗ не задано: надішли /settz у потрібній гілці групи.");
     return true;
   }
-  if (/^clear$/i.test(arg)) { await saveTz(env, { items: [] }); await sayX("🗑 ТЗ очищено."); return true; }
+  if (/^clear$/i.test(arg)) {
+    if (!isOwner(m)) { await sayX("⛔ Очистити ТЗ може тільки власник."); return true; }
+    await saveTz(env, { items: [] }); await sayX("🗑 ТЗ очищено."); return true;
+  }
   await sayX("Команди ТЗ: /tz · /tz set [текст або файл] · /tz add … · /tz done N [файл] · /tz undo N · /tz del N · /tz post · /tz clear");
   return true;
 }
@@ -653,6 +672,83 @@ async function getModelGroupId(env) {
 
 function isOwner(m) {
   return String(m?.from?.id) === ADMIN_CHAT_ID;
+}
+
+// ===== Ролі: власник і менеджер (керівник розробки) =====
+async function getManager(env) {
+  try { return JSON.parse(await env.SUPPORT_KV.get("role:manager")); } catch { return null; }
+}
+async function isManager(m, env) {
+  if (m._mgr !== undefined) return m._mgr;
+  const mg = await getManager(env);
+  m._mgr = !!(mg && m?.from?.id && String(mg.id) === String(m.from.id));
+  return m._mgr;
+}
+// власник або менеджер — без лімітів, попереджень, керують Ноликом/ТЗ/реєстром
+async function isStaff(m, env) {
+  return isOwner(m) || (await isManager(m, env));
+}
+
+var MANAGER_HELP = "🛠 Ти — менеджер / керівник розробки No Longer Watching.\n\n" +
+  "🤖 Нолик (у групі команди і тут, в особистих):\n" +
+  "• «нолик питання» або /ai питання — без лімітів і попереджень.\n" +
+  "• /ai give info текст — дописати інформацію про проєкт (довгий текст: /ai give info → повідомлення → /ai done).\n" +
+  "• /ai info — база знань · /ai status · /ai ping · /ai words add слово.\n" +
+  "• /ai bans · /ai ban ID · /ai unban ID — модерація Нолика.\n\n" +
+  "📋 ТЗ і реєстр моделей:\n" +
+  "• /tz — показати · /tz set — завантажити (текст, файл або повідомлення → /tz done).\n" +
+  "• /tz add … · /tz done N [файл] · /tz undo N · /tz del N · /tz post.\n" +
+  "• /models · /models add Назва1, Назва2 · /models del Назва.\n" +
+  "• Перешли сюди старі повідомлення з моделями з гілки 3D — додам у реєстр.\n" +
+  "• На питання «що це за модель?» після рендеру можеш відповідати й ти.\n\n" +
+  "Тільки власник: налаштування груп і гілок, заміна/скидання бази знань, модель AI, вимкнення Нолика, промо, розсилки, менеджер.";
+
+function realReplyTarget(m) {
+  const r = m.reply_to_message;
+  if (!r || !r.from) return null;
+  // у форумі «відповідь» на корінь гілки — це не справжній Reply
+  if (m.is_topic_message && r.message_id === m.message_thread_id) return null;
+  if (r.from.is_bot) return null;
+  return r.from;
+}
+
+async function setManager(env, u) {
+  const info = { id: String(u.id), name: [u.first_name, u.last_name].filter(Boolean).join(" ") || "—", username: u.username || null, at: Date.now() };
+  await env.SUPPORT_KV.put("role:manager", JSON.stringify(info));
+  return info;
+}
+function managerLabel(mg) {
+  return mg ? `${mg.name}${mg.username ? " @" + mg.username : ""} (ID ${mg.id})` : "не призначено";
+}
+
+// /setmanager, /unsetmanager, /manager — тільки власник
+async function handleManagerCommands(m, env) {
+  const text = (m.text || "").trim();
+  const c = /^\/(?:(set)[\s_]?manager|(unset|remove|del)[\s_]?manager|(manager))(?:@\w+)?(?:\s+(\S+))?\s*$/i.exec(text);
+  if (!c || !isOwner(m)) return false;
+  const ex = m.chat.type === "private" ? {} : replyTo(m);
+  if (c[3]) { await say(env, m.chat.id, "🛠 Менеджер / керівник розробки: " + managerLabel(await getManager(env)), ex); return true; }
+  if (c[2]) {
+    const old = await getManager(env);
+    await env.SUPPORT_KV.delete("role:manager");
+    await say(env, m.chat.id, old ? `✅ ${managerLabel(old)} більше не менеджер.` : "Менеджера й так не було.", ex);
+    return true;
+  }
+  // set: Reply на повідомлення людини або /setmanager ID
+  let u = realReplyTarget(m);
+  if (!u && c[4] && /^\d+$/.test(c[4])) {
+    const users = await getUsersList(env);
+    const known = users[c[4]] || {};
+    u = { id: c[4], first_name: known.name || "", username: known.username || null };
+  }
+  if (!u) { await say(env, m.chat.id, "Відповідай (Reply) командою /setmanager на повідомлення людини або напиши /setmanager ID.", ex); return true; }
+  if (String(u.id) === ADMIN_CHAT_ID) { await say(env, m.chat.id, "Ти й так власник 🙂", ex); return true; }
+  const info = await setManager(env, u);
+  await activate(env, info.id);
+  await unbanUser(env, info.id);
+  await say(env, m.chat.id, `✅ ${managerLabel(info)} — тепер менеджер / керівник розробки.\nКоманди — в особистих повідомленнях бота: /help`, ex);
+  await say(env, info.id, MANAGER_HELP); // якщо людина ще не запускала бота — не дійде, це нормально
+  return true;
 }
 
 function replyTo(m) {
