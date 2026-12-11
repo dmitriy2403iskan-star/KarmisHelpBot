@@ -242,7 +242,7 @@ function sniffFormat(bytes) {
 function makeTextureLoader(warnings) {
   let budget = MAX_TOTAL_TEXTURE_PIXELS;
   const cache = new Map();
-  return (bytes, key, name) => {
+  const load = (bytes, key, name) => {
     const label = name || key;
     if (cache.has(key)) return cache.get(key);
     if (!bytes) {
@@ -272,9 +272,13 @@ function makeTextureLoader(warnings) {
       warnings.push(`текстуру «${label}» не вдалося прочитати (${String(e?.message || e).slice(0, 80)})`);
       tex = null;
     }
+    if (tex) tex.name = label;
     cache.set(key, tex);
     return tex;
   };
+  // усі розкодовані текстури (для перевірки написів)
+  load.all = () => [...cache.values()].filter(Boolean);
+  return load;
 }
 
 // ---------- glTF / GLB ----------
@@ -862,6 +866,7 @@ export function softRender(path, files) {
   return {
     jpeg: new Uint8Array(jpg.buffer, jpg.byteOffset, jpg.byteLength),
     info: { tris: Math.round(tris), verts, meshes: meshes.length, materials: model.materials, textures: model.textures, size, bounds: { min, max } },
+    texImages: loadTex.all(),
     warnings: [...new Set(warnings)]
   };
 }

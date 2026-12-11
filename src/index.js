@@ -21,7 +21,7 @@ import {
   getRegistry, saveRegistry, getTz, saveTz, parseTz, formatTz, tzProgress, chunks,
   registerRendered, saveAsk, getAsk, dropAsk, matchTz, modelKey, withStrike, baseName
 } from "./models.js";
-import { checkModel, formatCheck, aiAdvice } from "./modelcheck.js";
+import { checkModel, formatCheck, aiAdvice, scanTextureText, finalizeCheck } from "./modelcheck.js";
 import { buildDigest, digestThread, bumpRenderStat } from "./digest.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
@@ -1038,7 +1038,7 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
   let rendered = 0;
   const errors = [];
   const done = []; // успішно відрендерені — для реєстру моделей
-  const sendResult = async (path, jpeg, info, how, warnings = []) => {
+  const sendResult = async (path, jpeg, info, how, warnings = [], texImages = null) => {
     let caption = captionFor(path, info) + "\n↖ перспектива · ↗ спереду · ↙ збоку · ↘ згори";
     if (warnings.length) caption += "\n\n" + warnings.slice(0, 4).map((w) => (w.startsWith("приховано") ? "ℹ️ " : "⚠️ ") + w).join("\n");
     const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, jpeg, caption.slice(0, 1020), threadOf(m));
@@ -1048,6 +1048,10 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
       let check = null;
       try {
         const res = checkModel(path, collected.files, info);
+        if (texImages?.length) {
+          await stage("перевірка написів на текстурах");
+          finalizeCheck(res, await scanTextureText(env, texImages).catch(() => []));
+        }
         check = res.verdict;
         await say(env, m.chat.id, formatCheck(res, await aiAdvice(env, res)), replyTo(m));
       } catch (e) { console.error("model check failed", e); }
@@ -1070,7 +1074,7 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
       continue;
     }
     await stage("відправка фото");
-    await sendResult(path, res.jpeg, res.info, "у воркері", res.warnings);
+    await sendResult(path, res.jpeg, res.info, "у воркері", res.warnings, res.texImages);
     const real = (res.warnings || []).filter((w) => !w.startsWith("приховано"));
     if (real.length) report.error = (report.error ? report.error + "; " : "") + real.join("; ");
   }

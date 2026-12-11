@@ -4,7 +4,13 @@
 // Вимоги: .glb, назва NLW_<Назва>.glb, масштаб у метрах, Y-up, трансформи запечені,
 // pivot знизу по центру, без віддзеркалення, стиснуті текстури, без російського тексту.
 
+import jpeg from "jpeg-js";
+
 const CHECK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const VISION_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+const VISION_FALLBACK = "@cf/meta/llama-3.2-11b-vision-instruct";
+const MAX_TEX_SCAN = 6;      // скільки текстур на модель перевіряти на написи
+const SCAN_SIDE = 1024;      // до якого розміру зменшувати текстуру перед AI
 
 function readGltfJson(bytes) {
   if (bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46) {
@@ -207,4 +213,126 @@ export async function aiAdvice(env, res) {
     console.error("model check AI failed", e);
     return "";
   }
+}
+
+// ===== Написи на текстурах (AI-зір) =====
+
+// Зменшити RGBA-текстуру до side px по довшій стороні (усереднення) і закодувати в JPEG
+function textureToJpeg(tex, side = SCAN_SIDE) {
+  const k = Math.max(1, Math.ceil(Math.max(tex.w, tex.h) / side));
+  const w = Math.max(1, Math.floor(tex.w / k)), h = Math.max(1, Math.floor(tex.h / k));
+  const out = new Uint8Array(w * h * 4);
+  let sum = 0, sum2 = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let dy = 0; dy < k; dy++) for (let dx = 0; dx < k; dx++) {
+      const sx = x * k + dx, sy = y * k + dy;
+      if (sx >= tex.w || sy >= tex.h) continue;
+      const i = (sy * tex.w + sx) * 4;
+      r += tex.data[i]; g += tex.data[i + 1]; b += tex.data[i + 2]; n++;
+    }
+    const o = (y * w + x) * 4;
+    out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = 255;
+    const l = (r + g + b) / (3 * n);
+    sum += l; sum2 += l * l;
+  }
+  const px = w * h, mean = sum / px;
+  const std = Math.sqrt(Math.max(0, sum2 / px - mean * mean));
+  const enc = jpeg.encode({ data: out, width: w, height: h }, 85).data;
+  return { bytes: new Uint8Array(enc.buffer, enc.byteOffset, enc.byteLength), std };
+}
+
+function toBase64(bytes) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+const OCR_PROMPT = "Это текстура 3D-модели для игры. Найди на ней любой читаемый текст: надписи, буквы, слова, логотипы, вывески, этикетки, цифры с буквами. " +
+  "Перепиши текст точно, как написано, ничего не переводя и не придумывая. Если текста нет — так и скажи. " +
+  "Ответь ТОЛЬКО JSON: {\"text\": \"найденный текст или пустая строка\", \"lang\": \"uk|en|ru|other|none\"}. " +
+  "uk — украинский, en — английский, ru — русский. Русский отличается буквами ы, э, ъ, ё; украинский — і, ї, є, ґ.";
+
+async function ocrOne(env, dataUri) {
+  const tries = [
+    () => env.AI.run(VISION_MODEL, {
+      messages: [{ role: "user", content: [{ type: "text", text: OCR_PROMPT }, { type: "image_url", image_url: { url: dataUri } }] }],
+      max_tokens: 200, temperature: 0, chat_template_kwargs: { enable_thinking: false }
+    }),
+    () => env.AI.run(VISION_FALLBACK, { messages: [{ role: "user", content: OCR_PROMPT }], image: dataUri, max_tokens: 200, temperature: 0 })
+  ];
+  for (const t of tries) {
+    try {
+      const res = await Promise.race([t(), new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), 20000))]);
+      const raw = String(res?.response ?? res?.choices?.[0]?.message?.content ?? res?.description ?? "");
+      const j = /\{[\s\S]*\}/.exec(raw);
+      if (j) { try { return JSON.parse(j[0]); } catch {} }
+      if (raw) return { text: "", lang: "none" };
+    } catch (e) {
+      console.error("ocr failed", e);
+    }
+  }
+  return null;
+}
+
+function langOf(text, hint) {
+  if (/[ыэъё]/i.test(text)) return "ru";
+  if (/[іїєґ]/i.test(text)) return "uk";
+  if (/[а-я]/i.test(text)) return hint === "uk" ? "uk" : hint === "ru" ? "ru" : "cyr";
+  if (/[a-z]/i.test(text)) return "en";
+  return hint || "other";
+}
+
+// textures — розкодовані текстури з рендеру ({w,h,data,name}). Повертає пункти перевірки.
+export async function scanTextureText(env, textures) {
+  if (!env.AI || !textures?.length) return [];
+  // пріоритет: вивіски/наліпки/постери і витягнуті текстури; тайлові (плитка, метал…) — в кінці
+  const score = (t) => {
+    const n = (t.name || "").toLowerCase();
+    const ar = Math.max(t.w, t.h) / Math.min(t.w, t.h);
+    let sc = 0;
+    if (/sign|label|text|logo|poster|decal|banner|board|plate|sticker|book|paper|screen|box|pack|вывес|вивіс|напис|табл|етикет|этикет/.test(n)) sc += 100;
+    if (ar >= 1.8) sc += 40;
+    if (/tile|plaster|concrete|brick|wood|ground|grass|metal|paint|rust|dirt|asphalt|floor|wall|detail|noise|fabric|leather/.test(n)) sc -= 50;
+    return sc + Math.min(20, (t.w * t.h) / 65536);
+  };
+  const pick = [...textures]
+    .filter((t) => Math.min(t.w, t.h) >= 64 && Math.max(t.w, t.h) >= 128 && !/norm|nrm|_n\.|rough|_orm|occlu|_ao|height|disp|mask/i.test(t.name || ""))
+    .sort((a, b) => score(b) - score(a));
+  const jobs = [];
+  for (const t of pick) {
+    if (jobs.length >= MAX_TEX_SCAN) break;
+    const { bytes, std } = textureToJpeg(t);
+    if (std < 6) continue; // однотонна текстура — написів там нема
+    jobs.push({ name: t.name, uri: "data:image/jpeg;base64," + toBase64(bytes) });
+  }
+  if (!jobs.length) return [];
+  const results = await Promise.all(jobs.map((j) => ocrOne(env, j.uri)));
+  const items = [];
+  const found = [];
+  let checked = 0;
+  results.forEach((r, i) => {
+    if (!r) return;
+    checked++;
+    const text = String(r.text || "").replace(/\s+/g, " ").trim().slice(0, 80);
+    if (!text || r.lang === "none") return;
+    found.push({ tex: jobs[i].name, text, lang: langOf(text, r.lang) });
+  });
+  for (const f of found) {
+    if (f.lang === "ru") items.push({ level: "bad", text: `російський напис на текстурі «${f.tex}»: «${f.text}» — прибрати або замінити на укр./англ.` });
+    else if (f.lang === "uk" || f.lang === "en") items.push({ level: "info", text: `напис на текстурі «${f.tex}»: «${f.text}» (${f.lang === "uk" ? "укр." : "англ."}) — ок` });
+    else if (f.lang === "cyr") items.push({ level: "warn", text: `кирилиця на текстурі «${f.tex}»: «${f.text}» — перевір, чи це не російська` });
+    else items.push({ level: "warn", text: `напис на текстурі «${f.tex}»: «${f.text}» — мова не укр./англ., перевір` });
+  }
+  if (checked && !found.length) items.push({ level: "ok", text: `написів на текстурах не знайдено (перевірено ${checked})` });
+  return items;
+}
+
+// Перерахувати вердикт після додавання пунктів
+export function finalizeCheck(res, extra = []) {
+  res.items.push(...extra);
+  const bad = res.items.some((i) => i.level === "bad");
+  const warn = res.items.some((i) => i.level === "warn");
+  res.verdict = bad ? "bad" : warn ? "warn" : "ok";
+  return res;
 }
