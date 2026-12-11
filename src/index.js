@@ -477,9 +477,16 @@ async function postTzUpdate(env, headline) {
   try { thread = JSON.parse(raw).thread || ""; } catch {}
   const tz = await getTz(env);
   const text = headline + (tz.items.length ? "\n\n" + formatTz(tz, { title: "📋 Нове ТЗ" }) : "");
+  // старе ТЗ, яке бот присилав раніше, видаляємо, щоб у гілці було лише актуальне
+  let prev = [];
+  try { prev = JSON.parse((await env.SUPPORT_KV.get("tz:posted")) || "[]"); } catch {}
+  for (const id of prev) await api(env, "deleteMessage", { chat_id: TEAM_GROUP_ID, message_id: id });
+  const posted = [];
   for (const part of chunks(text)) {
-    await say(env, TEAM_GROUP_ID, part, thread ? { message_thread_id: Number(thread) } : {});
+    const r = await say(env, TEAM_GROUP_ID, part, thread ? { message_thread_id: Number(thread) } : {});
+    if (r && r.ok && r.result) posted.push(r.result.message_id);
   }
+  await env.SUPPORT_KV.put("tz:posted", JSON.stringify(posted));
   return true;
 }
 
