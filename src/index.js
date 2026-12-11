@@ -220,7 +220,9 @@ async function handle(update, env, ctx) {
 
 // ===== Нолик — AI команди (src/ai.js) =====
 
-var NOLIK_RE = /^\s*(?:нолик|нолік|nolik)(?=$|[\s,.:!?;—–-])[\s,.:!?;—–-]*([\s\S]*)$/i;
+var NOLIK_RE = /^\s*[\/@]?(?:нолик|нолік|nolik)(?:@\w+)?(?=$|[\s,.:!?;—–-])[\s,.:!?;—–-]*([\s\S]*)$/i;
+// «нолик» десь у середині чи в кінці фрази: «слухай, нолик, …», «… , нолик?»
+var NOLIK_ANY_RE = /(?<![\p{L}\p{N}_])[\/@]?(?:нолик|нолік|nolik)(?![\p{L}\p{N}_])/iu;
 var AI_CMD_RE = /^\/(?:ai|nolik)(?:@\w+)?(?:\s+([\s\S]*))?$/i;
 
 // Повертає текст питання, якщо повідомлення адресоване Нолику, інакше null
@@ -228,6 +230,8 @@ async function nolikQuestion(m, env) {
   const text = (m.text || m.caption || "").trim();
   let r = NOLIK_RE.exec(text);
   if (r) return r[1].trim();
+  if (!text.startsWith("/") && NOLIK_ANY_RE.test(text))
+    return text.replace(NOLIK_ANY_RE, " ").replace(/\s+([,.:!?;])/g, "$1").replace(/^[\s,.:!?;—–-]+|[\s,;—–-]+$/g, "").replace(/\s{2,}/g, " ").trim();
   r = AI_CMD_RE.exec(text);
   if (r) return (r[1] || "").trim();
   const re = m.reply_to_message;
@@ -447,7 +451,15 @@ async function onOwnerAi(m, env) {
       "\n\nСлово ловиться як початок: «котик» спрацює і на «котики», «котиків».\n/ai words add слово1, слово2 — додати\n/ai words del слово — прибрати\n/ai words clear — очистити");
     return true;
   }
-  if (/^status$/i.test(arg)) { await sayX(await aiStatusText(env, await getModelGroupId(env))); return true; }
+  if (/^status$/i.test(arg)) {
+    const me = await api(env, "getMe", {});
+    const priv = me?.result?.can_read_all_group_messages;
+    const note = priv === false
+      ? "\n\n⚠️ Telegram: у бота ввімкнено Privacy mode — у групі він бачить лише команди (/ai), а звичайні повідомлення «Нолик, …» до нього НЕ доходять.\nВиправлення: @BotFather → /mybots → бот → Bot Settings → Group Privacy → Turn off, потім прибрати бота з групи й додати знову (або зробити його адміном групи)."
+      : priv === true ? "\n\n👁 Бачить усі повідомлення групи: так" : "";
+    await sayX((await aiStatusText(env, await getModelGroupId(env))) + note);
+    return true;
+  }
   if (/^off$/i.test(arg)) { await env.SUPPORT_KV.put("ai:off", "1"); await sayX("⏸ Нолик выключен для группы. /ai on — включить."); return true; }
   if (/^on$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:off"); await sayX("✅ Нолик включён."); return true; }
   if (/^new$/i.test(arg)) { await resetAiHistory(env, `${chat}:${m.from.id}`); await sayX("🔄 Новая беседа."); return true; }
