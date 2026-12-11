@@ -19,7 +19,7 @@ import {
 import { softRender, NeedBrowserError } from "./softrender.js";
 import {
   getRegistry, saveRegistry, getTz, saveTz, parseTz, formatTz, tzProgress, chunks,
-  registerRendered, saveAsk, getAsk, dropAsk, matchTz, modelKey
+  registerRendered, saveAsk, getAsk, dropAsk, matchTz, modelKey, withStrike, baseName
 } from "./models.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
@@ -68,7 +68,9 @@ var CONFIG = {
     "• /tz set — завантажити ТЗ (текстом, файлом .txt/.md або кількома повідомленнями → /tz done).\n" +
     "• /settz — надіслати В ГІЛЦІ, куди публікувати оновлене ТЗ.\n" +
     "• /tz — показати ТЗ · /tz post — опублікувати · /tz done N, /tz undo N, /tz add …, /tz del N.\n" +
-    "• /models — скільки моделей і які · /models add Назва1, Назва2 — додати вже наявні вручну.\n\n" +
+    "• /models — скільки моделей і які · /models add Назва1, Назва2 — додати вже наявні вручну.\n" +
+    "• Старі моделі: перешли боту сюди повідомлення з файлами з гілки 3D — додам у реєстр.\n" +
+    "• У ТЗ готові пункти позначай хрестиком ❌/✖/[x] або закресленням — я їх зарахую.\n\n" +
     "3D-рендер:\n" +
     "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
     "• /status — статус рендеру: що рендериться зараз, останні рендери, ліміт браузера.\n" +
@@ -174,6 +176,7 @@ async function handle(update, env, ctx) {
   }
 
   if (String(m.chat.id) === ADMIN_CHAT_ID) {
+    if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
     if (m.reply_to_message) return onAdmin(m, env);
@@ -298,7 +301,7 @@ async function onOwnerAi(m, env) {
     if (inGroup) return false;
     // режим збору довгого тексту: усе, що не команда, дописуємо в буфер
     if (collecting && m.text && !m.reply_to_message && !text.startsWith("/") && !NOLIK_RE.test(text)) {
-      const buf = (collecting === "1" ? "" : collecting) + (collecting === "1" ? "" : "\n") + m.text;
+      const buf = (collecting === "1" ? "" : collecting) + (collecting === "1" ? "" : "\n") + withStrike(m.text, m.entities);
       await env.SUPPORT_KV.put("ai:collect", buf, { expirationTtl: 1800 });
       await sayX(`📥 Принял (${buf.length} симв.). Ещё текст — или /ai done (для ТЗ — /tz done), чтобы сохранить.`, ex);
       return true;
@@ -489,6 +492,42 @@ async function handleAskReply(m, env, ask) {
   if (headline) await postTzUpdate(env, headline);
 }
 
+// Власник пересилає в особисті старі повідомлення з моделями з гілки 3D → вони потрапляють у реєстр
+async function handleForwardedModel(m, env) {
+  const doc = m.document;
+  const fwd = m.forward_origin || m.forward_from || m.forward_sender_name || m.forward_date;
+  if (!doc || !fwd || !isRenderableUpload(doc.file_name || "")) return false;
+  const o = m.forward_origin || {};
+  const u = o.sender_user || m.forward_from;
+  const author = u ? (u.username ? "@" + u.username : [u.first_name, u.last_name].filter(Boolean).join(" ")) :
+    (o.sender_user_name || m.forward_sender_name || o.author_signature || o.sender_chat?.title || o.chat?.title || "");
+  let names = [doc.file_name];
+  if (/\.zip$/i.test(doc.file_name || "")) {
+    try {
+      if ((doc.file_size || 0) > MAX_TELEGRAM_FILE_BYTES) throw new Error("завеликий");
+      const f = await api(env, "getFile", { file_id: doc.file_id });
+      const r = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${f.result.file_path}`);
+      names = collectFiles(doc.file_name, new Uint8Array(await r.arrayBuffer())).models.map(baseName);
+    } catch (e) {
+      await say(env, m.chat.id, `⚠️ Не вдалося відкрити архів ${doc.file_name}: ${String(e?.message || e)}`, { reply_to_message_id: m.message_id });
+      return true;
+    }
+  }
+  const reg = await getRegistry(env);
+  const added = [];
+  for (const name of names) {
+    const key = modelKey(name);
+    if (!key || reg.some((x) => x.key === key)) continue;
+    reg.push({ key, file: name, author, authorId: u?.id || null, at: (m.forward_date || o.date || 0) * 1000 || Date.now(), tris: null, desc: "", tz: null, forwarded: true });
+    added.push(name);
+  }
+  await saveRegistry(env, reg);
+  await say(env, m.chat.id, added.length
+    ? `➕ У реєстр: ${added.join(", ")}${author ? " (" + author + ")" : ""}. Моделей: ${reg.length}.`
+    : `Вже є в реєстрі. Моделей: ${reg.length}.`, { reply_to_message_id: m.message_id });
+  return true;
+}
+
 async function setTzFromText(env, chat, text) {
   const items = parseTz(text);
   if (!items.length) return say(env, chat, "❌ Не знайшов жодного пункту. Кожна модель — окремим рядком.");
@@ -551,10 +590,13 @@ async function handleTzCommands(m, env) {
   }
   const tz = await getTz(env);
   if ((r = /^set(?:\s+([\s\S]*))?$/i.exec(arg))) {
-    let src = (r[1] || "").trim();
+    // беремо текст разом із закресленнями (Telegram передає їх окремо, як entities)
+    const full = withStrike(m.text || m.caption || "", m.entities || m.caption_entities);
+    let src = (/^\/tz(?:@\w+)?\s+set(?:\s+([\s\S]*))?$/i.exec(full.trim())?.[1] || "").trim();
     try {
       if (!src && m.document) src = await readTextDocument(env, m.document);
-      if (!src && m.reply_to_message) src = m.reply_to_message.text || (m.reply_to_message.document ? await readTextDocument(env, m.reply_to_message.document) : "");
+      const rm = m.reply_to_message;
+      if (!src && rm) src = rm.text ? withStrike(rm.text, rm.entities) : (rm.document ? await readTextDocument(env, rm.document) : "");
     } catch (e) { await sayX("❌ " + e.message); return true; }
     if (!src) {
       if (m.chat.type !== "private") { await sayX("Список ТЗ завантажуй в особистих повідомленнях бота: /tz set"); return true; }

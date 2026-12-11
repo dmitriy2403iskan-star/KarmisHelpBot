@@ -39,6 +39,38 @@ export async function saveTz(env, tz) {
   await env.SUPPORT_KV.put(TZ_KEY, JSON.stringify(tz));
 }
 
+// Telegram-форматування «закреслений» → ~~текст~~ (щоб не загубилося при збереженні)
+export function withStrike(text, entities) {
+  text = String(text || "");
+  const ents = (entities || []).filter((e) => e.type === "strikethrough").sort((x, y) => y.offset - x.offset);
+  for (const e of ents) {
+    text = text.slice(0, e.offset) + "~~" + text.slice(e.offset, e.offset + e.length) + "~~" + text.slice(e.offset + e.length);
+  }
+  return text;
+}
+
+// Позначки «готово» в ТЗ: хрестик, галочка, [x], закреслений текст
+const MARKS = "❌✖✗✘☒✔✓✅☑❎✕";
+const MARK_START = new RegExp(`^(?:[${MARKS}]\\uFE0F?|\\[\\s?[xхXХ+]\\s?\\]|\\([xхXХ]\\)|[xхXХ×](?=\\s))\\s*`, "u");
+const MARK_END = new RegExp(`\\s*(?:[${MARKS}]\\uFE0F?|\\[\\s?[xхXХ+]\\s?\\]|\\([xхXХ]\\)|(?<=\\s)[xхXХ×])$`, "u");
+
+export function parseTzLine(line) {
+  let t = line.trim();
+  let done = false;
+  // закреслення: ~~текст~~, <s>текст</s>, або символи з комбінованою рискою (t̶e̶x̶t̶)
+  if (/~~.+~~/.test(t) || /<(s|del|strike)>/i.test(t)) { done = true; t = t.replace(/~~/g, "").replace(/<\/?(s|del|strike)>/gi, ""); }
+  if (/[\u0335\u0336\u0337\u0338]/.test(t)) { done = true; t = t.replace(/[\u0335\u0336\u0337\u0338]/g, ""); }
+  // маркер списку
+  t = t.replace(/^(?:[-*•–—▪◦·]|\d+[.)])\s*/, "");
+  for (let k = 0; k < 3; k++) {
+    if (MARK_START.test(t)) { done = true; t = t.replace(MARK_START, ""); }
+    if (MARK_END.test(t)) { done = true; t = t.replace(MARK_END, ""); }
+    t = t.replace(/^(?:[-*•–—▪◦·]|\d+[.)])\s*/, "").trim();
+  }
+  t = t.replace(/^\[\s*\]\s*/, "").replace(/^[⬜☐]\s*/u, "").replace(/^~+|~+$/g, "").trim();
+  return { text: t, done };
+}
+
 // Текст ТЗ → пункти. Порожні рядки пропускаємо; рядок, що закінчується «:» або починається з #, — розділ.
 export function parseTz(text) {
   const items = [];
@@ -46,14 +78,13 @@ export function parseTz(text) {
   for (let line of String(text || "").split(/\r?\n/)) {
     line = line.trim();
     if (!line) continue;
-    if (/^#+\s*/.test(line) || (/:$/.test(line) && line.length < 80)) {
+    if (/^#+\s*/.test(line) || (/:$/.test(line) && line.length < 80 && !/~~/.test(line))) {
       section = line.replace(/^#+\s*/, "").replace(/:$/, "").trim();
       continue;
     }
-    const clean = line.replace(/^(?:[-*•–—▪◦·]|\d+[.)]|\[\s?[xх ]?\s?\])\s*/i, "").trim();
+    const { text: clean, done } = parseTzLine(line);
     if (!clean) continue;
-    const done = /^\[\s?[xх]\s?\]/i.test(line) || /^✅/.test(line);
-    items.push({ n: items.length + 1, text: clean.replace(/^✅\s*/, ""), section, done });
+    items.push({ n: items.length + 1, text: clean, section, done });
   }
   return items;
 }
