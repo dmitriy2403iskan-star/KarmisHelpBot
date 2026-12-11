@@ -18,6 +18,10 @@ import {
 } from "./render3d.js";
 import { softRender, NeedBrowserError } from "./softrender.js";
 import {
+  getRegistry, saveRegistry, getTz, saveTz, parseTz, formatTz, tzProgress, chunks,
+  registerRendered, saveAsk, getAsk, dropAsk, matchTz, modelKey
+} from "./models.js";
+import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
   isOnTopic, getExtraWords, setExtraWords,
@@ -59,6 +63,12 @@ var CONFIG = {
     "   /ai bans — бан-лист, /ai unban ID або @username, /ai ban ID. Ліміт: " + AI_DAILY_LIMIT + " запитів/добу.\n" +
     "   /ai words add слово — додати своє слово теми, /ai words — список.\n" +
     "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n\n" +
+    "📋 Реєстр моделей і ТЗ:\n" +
+    "• Кожна модель після рендеру в гілці 3D потрапляє в реєстр; бот питає автора, що це, і зіставляє з ТЗ.\n" +
+    "• /tz set — завантажити ТЗ (текстом, файлом .txt/.md або кількома повідомленнями → /tz done).\n" +
+    "• /settz — надіслати В ГІЛЦІ, куди публікувати оновлене ТЗ.\n" +
+    "• /tz — показати ТЗ · /tz post — опублікувати · /tz done N, /tz undo N, /tz add …, /tz del N.\n" +
+    "• /models — скільки моделей і які · /models add Назва1, Назва2 — додати вже наявні вручну.\n\n" +
     "3D-рендер:\n" +
     "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
     "• /status — статус рендеру: що рендериться зараз, останні рендери, ліміт браузера.\n" +
@@ -136,6 +146,14 @@ async function handle(update, env, ctx) {
     if (await maybeHandleGroupSetup(m, env)) return;
     // Групу команди обробляємо окремо; в інших групах бот (і Нолик) мовчить
     if (String(m.chat.id) === TEAM_GROUP_ID) {
+      // відповідь автора на «що це за модель?» → реєстр + ТЗ
+      if (m.reply_to_message && m.text && !m.text.startsWith("/")) {
+        const ask = await getAsk(env, m.chat.id, m.reply_to_message.message_id);
+        if (ask) return handleAskReply(m, env, ask);
+      }
+      if (await handleTzCommands(m, env)) return;
+      // команди власника /ai … (ping, status, give info…) працюють і тут
+      if (isOwner(m) && /^\/(ai|nolik|aigiveinfo)(@\w+)?(\s|$)/i.test((m.text || m.caption || "").trim()) && (await onOwnerAi(m, env))) return;
       // Нолик відповідає в будь-якій гілці групи команди
       const q = await nolikQuestion(m, env);
       if (q !== null) return replyNolik(m, env, q);
@@ -156,6 +174,7 @@ async function handle(update, env, ctx) {
   }
 
   if (String(m.chat.id) === ADMIN_CHAT_ID) {
+    if (await handleTzCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
     if (m.reply_to_message) return onAdmin(m, env);
     return onAdminTop(m, env);
@@ -252,31 +271,36 @@ async function readTextDocument(env, doc) {
   return (await r.text()).replace(/^\uFEFF/, "").trim();
 }
 
-async function addKnowledge(env, chat, piece, replace = false) {
+async function addKnowledge(env, chat, piece, replace = false, ex = {}) {
   piece = String(piece || "").trim();
-  if (!piece) return say(env, chat, "Пусто — нечего добавлять.");
+  if (!piece) return say(env, chat, "Пусто — нечего добавлять.", ex);
   const cur = await env.SUPPORT_KV.get("ai:knowledge");
   const base = replace ? piece : (cur || AI_BASE_KNOWLEDGE) + "\n\n" + piece;
   if (base.length > AI_MAX_KNOWLEDGE)
-    return say(env, chat, `❌ База знаний получится слишком большой (${base.length} симв., максимум ${AI_MAX_KNOWLEDGE}). Сократи текст или замени базу: /ai set info …`);
+    return say(env, chat, `❌ База знаний получится слишком большой (${base.length} симв., максимум ${AI_MAX_KNOWLEDGE}). Сократи текст или замени базу: /ai set info …`, ex);
   await setKnowledge(env, base);
-  return say(env, chat, `✅ ${replace ? "База знаний заменена" : "Добавлено в базу знаний"} (+${piece.length} симв., всего ${base.length}).\nПроверить: «нолик что ты знаешь о проекте?»`);
+  return say(env, chat, `✅ ${replace ? "База знаний заменена" : "Добавлено в базу знаний"} (+${piece.length} симв., всего ${base.length}).\nПроверить: «нолик что ты знаешь о проекте?»`, ex);
 }
 
 // Команди власника в особистому чаті. true — повідомлення оброблено.
 async function onOwnerAi(m, env) {
   const chat = m.chat.id;
   const text = (m.text || m.caption || "").trim();
-  const collecting = await env.SUPPORT_KV.get("ai:collect");
+  // у групі команди власник теж може керувати Ноликом: відповіді йдуть у ту саму гілку
+  const inGroup = m.chat.type !== "private";
+  const ex = inGroup ? replyTo(m) : {};
+  const sayX = (t, e) => say(env, chat, t, e || ex);
+  const collecting = inGroup ? null : await env.SUPPORT_KV.get("ai:collect");
 
   const cmd = AI_CMD_RE.exec(text);
   const legacy = /^\/aigiveinfo(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
   if (!cmd && !legacy) {
+    if (inGroup) return false;
     // режим збору довгого тексту: усе, що не команда, дописуємо в буфер
     if (collecting && m.text && !m.reply_to_message && !text.startsWith("/") && !NOLIK_RE.test(text)) {
       const buf = (collecting === "1" ? "" : collecting) + (collecting === "1" ? "" : "\n") + m.text;
       await env.SUPPORT_KV.put("ai:collect", buf, { expirationTtl: 1800 });
-      await say(env, chat, `📥 Принял (${buf.length} симв.). Ещё текст — или /ai done, чтобы сохранить.`);
+      await sayX(`📥 Принял (${buf.length} симв.). Ещё текст — или /ai done (для ТЗ — /tz done), чтобы сохранить.`, ex);
       return true;
     }
     if (collecting && m.document) {
@@ -284,8 +308,8 @@ async function onOwnerAi(m, env) {
         const t = await readTextDocument(env, m.document);
         const buf = (collecting === "1" ? "" : collecting + "\n") + t;
         await env.SUPPORT_KV.put("ai:collect", buf, { expirationTtl: 1800 });
-        await say(env, chat, `📥 Файл принят (${buf.length} симв.). /ai done — сохранить.`);
-      } catch (e) { await say(env, chat, "❌ " + e.message); }
+        await sayX(`📥 Файл принят (${buf.length} симв.). /ai done (для ТЗ — /tz done) — сохранить.`, ex);
+      } catch (e) { await sayX("❌ " + e.message, ex); }
       return true;
     }
     const q = NOLIK_RE.exec(text);
@@ -297,61 +321,67 @@ async function onOwnerAi(m, env) {
   let r;
   if ((r = /^(?:give\s*info|add\s*info|info\s*add|дай\s*инфо|додай)(?:\s+([\s\S]*))?$/i.exec(arg))) {
     if (m.document) {
-      try { await addKnowledge(env, chat, await readTextDocument(env, m.document)); }
-      catch (e) { await say(env, chat, "❌ " + e.message); }
+      try { await addKnowledge(env, chat, await readTextDocument(env, m.document), false, ex); }
+      catch (e) { await sayX("❌ " + e.message, ex); }
       return true;
     }
     const replied = m.reply_to_message;
     const piece = (r[1] || "").trim() || (replied ? (replied.text || replied.caption || "") : "");
     if (!piece && replied?.document) {
-      try { await addKnowledge(env, chat, await readTextDocument(env, replied.document)); }
-      catch (e) { await say(env, chat, "❌ " + e.message); }
+      try { await addKnowledge(env, chat, await readTextDocument(env, replied.document), false, ex); }
+      catch (e) { await sayX("❌ " + e.message, ex); }
+      return true;
+    }
+    if (!piece && inGroup) {
+      await sayX("Довгий текст або файл завантажуй в особистих повідомленнях бота: /ai give info", ex);
       return true;
     }
     if (!piece) {
       await env.SUPPORT_KV.put("ai:collect", "1", { expirationTtl: 1800 });
-      await say(env, chat, "📝 Жду текст для Нолика. Отправляй сообщения или файл .txt/.md — длинный текст Telegram сам разобьёт на части, это ок.\n\nКогда всё — /ai done. Отмена — /ai cancel.");
+      await sayX("📝 Жду текст для Нолика. Отправляй сообщения или файл .txt/.md — длинный текст Telegram сам разобьёт на части, это ок.\n\nКогда всё — /ai done. Отмена — /ai cancel.", ex);
       return true;
     }
-    await addKnowledge(env, chat, piece);
+    await addKnowledge(env, chat, piece, false, ex);
     return true;
   }
   if (/^done$/i.test(arg)) {
-    await env.SUPPORT_KV.delete("ai:collect");
-    if (!collecting || collecting === "1") { await say(env, chat, "Нечего сохранять — текст не получен."); return true; }
-    await addKnowledge(env, chat, collecting);
+    const target = await env.SUPPORT_KV.get("collect:target");
+    await Promise.all([env.SUPPORT_KV.delete("ai:collect"), env.SUPPORT_KV.delete("collect:target")]);
+    if (!collecting || collecting === "1") { await sayX("Нечего сохранять — текст не получен."); return true; }
+    if (target === "tz") { await setTzFromText(env, chat, collecting); return true; }
+    await addKnowledge(env, chat, collecting, false, ex);
     return true;
   }
-  if (/^cancel$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:collect"); await say(env, chat, "Отменено."); return true; }
+  if (/^cancel$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:collect"); await sayX("Отменено.", ex); return true; }
   if ((r = /^set\s*info(?:\s+([\s\S]*))?$/i.exec(arg))) {
     if (m.document) {
-      try { await addKnowledge(env, chat, await readTextDocument(env, m.document), true); }
-      catch (e) { await say(env, chat, "❌ " + e.message); }
+      try { await addKnowledge(env, chat, await readTextDocument(env, m.document), true, ex); }
+      catch (e) { await sayX("❌ " + e.message, ex); }
       return true;
     }
-    if (!r[1]) { await say(env, chat, "Так: /ai set info текст (или файл .txt с этой подписью)"); return true; }
-    await addKnowledge(env, chat, r[1], true);
+    if (!r[1]) { await sayX("Так: /ai set info текст (или файл .txt с этой подписью)", ex); return true; }
+    await addKnowledge(env, chat, r[1], true, ex);
     return true;
   }
   if (/^(?:show\s*)?info$/i.test(arg)) {
     const k = await getKnowledge(env);
-    await say(env, chat, `📚 База знаний Нолика (${k.length} симв.):`);
-    for (let i = 0; i < k.length; i += 3800) await say(env, chat, k.slice(i, i + 3800));
+    await sayX(`📚 База знаний Нолика (${k.length} симв.):`, ex);
+    for (let i = 0; i < k.length; i += 3800) await sayX(k.slice(i, i + 3800), ex);
     return true;
   }
   if (/^(?:reset|clear)\s*info$/i.test(arg)) {
     await env.SUPPORT_KV.delete("ai:knowledge");
-    await say(env, chat, "🗑 База знаний сброшена до базовой. Загрузить заново: /ai give info");
+    await sayX("🗑 База знаний сброшена до базовой. Загрузить заново: /ai give info", ex);
     return true;
   }
   if (/^ping$/i.test(arg)) {
-    await api(env, "sendChatAction", { chat_id: chat, action: "typing" });
-    await say(env, chat, await pingModels(env));
+    await api(env, "sendChatAction", Object.assign({ chat_id: chat, action: "typing" }, ex.message_thread_id ? { message_thread_id: ex.message_thread_id } : {}));
+    await sayX(await pingModels(env), ex);
     return true;
   }
   if (/^bans?$/i.test(arg)) {
     const bans = await listBans(env);
-    await say(env, chat, bans.length
+    await sayX(bans.length
       ? "🚫 Бан-лист Нолика:\n" + bans.map((b) => `• ${b.name || "?"}${b.username ? " @" + b.username : ""} — ID ${b.id}`).join("\n") + "\n\nРозбанити: /ai unban ID або @username"
       : "Бан-лист Нолика порожній.");
     return true;
@@ -361,11 +391,11 @@ async function onOwnerAi(m, env) {
     if (id.startsWith("@") || !/^-?\d+$/.test(id)) {
       const uname = id.replace(/^@/, "").toLowerCase();
       const hit = (await listBans(env)).find((b) => (b.username || "").toLowerCase() === uname);
-      if (!hit) { await say(env, chat, "Не знайшов такого username у бан-листі. Вкажи числовий ID."); return true; }
+      if (!hit) { await sayX("Не знайшов такого username у бан-листі. Вкажи числовий ID."); return true; }
       id = hit.id;
     }
-    if (r[1].toLowerCase() === "unban") { await unbanUser(env, id); await say(env, chat, `✅ ID ${id} розбанено, попередження обнулено.`); }
-    else { await banUser(env, id, { name: "вручну" }); await say(env, chat, `🚫 ID ${id} у бан-листі Нолика.`); }
+    if (r[1].toLowerCase() === "unban") { await unbanUser(env, id); await sayX(`✅ ID ${id} розбанено, попередження обнулено.`); }
+    else { await banUser(env, id, { name: "вручну" }); await sayX(`🚫 ID ${id} у бан-листі Нолика.`); }
     return true;
   }
   if ((r = /^words?(?:\s+(add|del|remove|clear)\s*([\s\S]*))?$/i.exec(arg))) {
@@ -375,23 +405,202 @@ async function onOwnerAi(m, env) {
     if (op === "add") words = await setExtraWords(env, [...words, ...list]);
     else if (op === "del" || op === "remove") words = await setExtraWords(env, words.filter((w) => !list.includes(w)));
     else if (op === "clear") words = await setExtraWords(env, []);
-    await say(env, chat, "🔑 Додаткові слова теми (крім вбудованих):\n" + (words.join(", ") || "немає") +
+    await sayX("🔑 Додаткові слова теми (крім вбудованих):\n" + (words.join(", ") || "немає") +
       "\n\nСлово ловиться як початок: «котик» спрацює і на «котики», «котиків».\n/ai words add слово1, слово2 — додати\n/ai words del слово — прибрати\n/ai words clear — очистити");
     return true;
   }
-  if (/^status$/i.test(arg)) { await say(env, chat, await aiStatusText(env, await getModelGroupId(env))); return true; }
-  if (/^off$/i.test(arg)) { await env.SUPPORT_KV.put("ai:off", "1"); await say(env, chat, "⏸ Нолик выключен для группы. /ai on — включить."); return true; }
-  if (/^on$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:off"); await say(env, chat, "✅ Нолик включён."); return true; }
-  if (/^new$/i.test(arg)) { await resetAiHistory(env, `${chat}:${m.from.id}`); await say(env, chat, "🔄 Новая беседа."); return true; }
+  if (/^status$/i.test(arg)) { await sayX(await aiStatusText(env, await getModelGroupId(env))); return true; }
+  if (/^off$/i.test(arg)) { await env.SUPPORT_KV.put("ai:off", "1"); await sayX("⏸ Нолик выключен для группы. /ai on — включить."); return true; }
+  if (/^on$/i.test(arg)) { await env.SUPPORT_KV.delete("ai:off"); await sayX("✅ Нолик включён."); return true; }
+  if (/^new$/i.test(arg)) { await resetAiHistory(env, `${chat}:${m.from.id}`); await sayX("🔄 Новая беседа."); return true; }
   if ((r = /^model(?:\s+(\S+))?$/i.exec(arg))) {
-    if (!r[1]) { await env.SUPPORT_KV.delete("ai:model"); await say(env, chat, `Модель: стандартная (${AI_DEFAULT_MODEL}).`); return true; }
-    if (!/^@(cf|hf)\/[\w.\-]+\/[\w.\-]+$/.test(r[1])) { await say(env, chat, "❌ Формат: /ai model @cf/автор/модель"); return true; }
-    await env.SUPPORT_KV.put("ai:model", r[1]);
-    await say(env, chat, `✅ Модель: ${r[1]}. Если не ответит — возьмётся резервная.`);
+    if (!r[1]) { await env.SUPPORT_KV.delete("ai:model"); await sayX(`Модель: стандартная (${AI_DEFAULT_MODEL}).`); return true; }
+    if (!/^@(cf|hf)\/[\w.\-]+\/[\w.\-]+$/.test(r[1])) { await sayX("❌ Формат: /ai model @cf/автор/модель"); return true; }
+    await env.SUPPORT_KV.put("ai:model", r[1], ex);
+    await sayX(`✅ Модель: ${r[1]}. Если не ответит — возьмётся резервная.`, ex);
     return true;
   }
   // усе інше після /ai — питання Нолику
   await replyNolik(m, env, arg);
+  return true;
+}
+
+// ===== Реєстр моделей і ТЗ (src/models.js) =====
+
+function authorOf(m) {
+  return m.from?.username ? "@" + m.from.username : [m.from?.first_name, m.from?.last_name].filter(Boolean).join(" ") || "?";
+}
+
+// Після рендеру: записати в реєстр і спитати автора, що це за модель
+async function askAboutModels(m, env, done) {
+  const toAsk = await registerRendered(env, m, done);
+  for (const e of toAsk.slice(0, 6)) {
+    const sent = await say(env, m.chat.id,
+      `🧾 ${authorOf(m)}, що це за модель — ${e.file}?\nВідповідай (Reply) на це повідомлення кількома словами, наприклад «каска для М4». Я зіставлю її з ТЗ.`,
+      replyTo(m));
+    if (sent?.ok) await saveAsk(env, m.chat.id, sent.result.message_id, { key: e.key, file: e.file, authorId: m.from?.id || null });
+  }
+}
+
+async function postTzUpdate(env, headline) {
+  const raw = await env.SUPPORT_KV.get("tz:thread");
+  if (!raw) return false;
+  let thread = "";
+  try { thread = JSON.parse(raw).thread || ""; } catch {}
+  const tz = await getTz(env);
+  const text = headline + (tz.items.length ? "\n\n" + formatTz(tz, { title: "📋 Нове ТЗ" }) : "");
+  for (const part of chunks(text)) {
+    await say(env, TEAM_GROUP_ID, part, thread ? { message_thread_id: Number(thread) } : {});
+  }
+  return true;
+}
+
+async function handleAskReply(m, env, ask) {
+  if (ask.authorId && String(m.from.id) !== String(ask.authorId) && !isOwner(m)) return; // відповідає лише автор або власник
+  const desc = m.text.trim().slice(0, 300);
+  const reg = await getRegistry(env);
+  const e = reg.find((x) => x.key === ask.key);
+  if (!e) return;
+  e.desc = desc;
+  const tz = await getTz(env);
+  let reply, headline = null;
+  if (!tz.items.length) {
+    reply = `✅ Записав: ${e.file} — «${desc}». Моделей у реєстрі: ${reg.length}.\n(ТЗ ще не завантажене.)`;
+  } else {
+    await api(env, "sendChatAction", Object.assign({ chat_id: m.chat.id, action: "typing" }, threadOf(m) ? { message_thread_id: threadOf(m) } : {}));
+    const { n } = await matchTz(env, tz, e.file, desc);
+    const it = n ? tz.items.find((i) => i.n === n) : null;
+    if (it) {
+      const wasDone = it.done;
+      Object.assign(it, { done: true, model: e.file, author: e.author, at: Date.now() });
+      e.tz = it.n;
+      await saveTz(env, tz);
+      const { total, done } = tzProgress(tz);
+      reply = `✅ Записав: ${e.file} — «${desc}».\nЦе пункт ТЗ №${it.n}: «${it.text}». Готово ${done} з ${total}.\nЯкщо я помилився — власник виправить: /tz undo ${it.n}`;
+      if (!wasDone) headline = `🆕 Оновлення ТЗ: ✅ №${it.n} «${it.text}» — ${e.file} (${e.author})`;
+    } else {
+      reply = `✅ Записав: ${e.file} — «${desc}».\nУ ТЗ такого пункту не знайшов — записав як модель поза ТЗ.`;
+      headline = `➕ Нова модель поза ТЗ: ${e.file} — «${desc}» (${e.author})`;
+    }
+  }
+  await saveRegistry(env, reg);
+  await dropAsk(env, m.chat.id, m.reply_to_message.message_id);
+  await say(env, m.chat.id, reply, replyTo(m));
+  if (headline) await postTzUpdate(env, headline);
+}
+
+async function setTzFromText(env, chat, text) {
+  const items = parseTz(text);
+  if (!items.length) return say(env, chat, "❌ Не знайшов жодного пункту. Кожна модель — окремим рядком.");
+  // зберегти позначки виконання, якщо пункт з таким самим текстом уже був закритий
+  const old = await getTz(env);
+  for (const it of items) {
+    const prev = old.items.find((o) => o.done && o.text.toLowerCase() === it.text.toLowerCase());
+    if (prev && !it.done) Object.assign(it, { done: true, model: prev.model, author: prev.author, at: prev.at });
+  }
+  await saveTz(env, { items });
+  const { total, done } = tzProgress({ items });
+  await say(env, chat, `✅ ТЗ збережено: пунктів ${total}, готово ${done}.\nПоказати: /tz · Опублікувати в гілку ТЗ: /tz post`);
+}
+
+// /tz і /models. Перегляд — усім у групі команди; зміни — тільки власнику.
+async function handleTzCommands(m, env) {
+  const text = (m.text || m.caption || "").trim();
+  const c = /^\/(tz|models)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+  if (!c) return false;
+  const chat = m.chat.id;
+  const ex = m.chat.type === "private" ? {} : replyTo(m);
+  const sayX = (t) => say(env, chat, t, ex);
+  const owner = isOwner(m);
+  const cmd = c[1].toLowerCase();
+  const arg = (c[2] || "").trim();
+  let r;
+
+  if (cmd === "models") {
+    const reg = await getRegistry(env);
+    if (owner && (r = /^add\s+([\s\S]+)$/i.exec(arg))) {
+      const names = r[1].split(/[,\n]+/).map((x) => x.trim()).filter(Boolean);
+      let added = 0;
+      for (const name of names) {
+        const key = modelKey(name);
+        if (!key || reg.some((x) => x.key === key)) continue;
+        reg.push({ key, file: name, author: "", authorId: null, at: Date.now(), tris: null, desc: "", tz: null, manual: true });
+        added++;
+      }
+      await saveRegistry(env, reg);
+      await sayX(`✅ Додано ${added}. Моделей у реєстрі: ${reg.length}.`);
+      return true;
+    }
+    if (owner && (r = /^del\s+(.+)$/i.exec(arg))) {
+      const key = modelKey(r[1]);
+      const left = reg.filter((x) => x.key !== key);
+      await saveRegistry(env, left);
+      await sayX(left.length < reg.length ? `🗑 Видалено. Моделей: ${left.length}.` : "Не знайшов такої моделі.");
+      return true;
+    }
+    const lines = reg.slice(-60).map((e) => `• ${e.file}${e.desc ? " — " + e.desc : ""}${e.author ? " (" + e.author + ")" : ""}${e.tz ? " · ТЗ №" + e.tz : ""}`);
+    const body = `🧊 Моделей у реєстрі: ${reg.length}` + (reg.length > 60 ? " (показані останні 60)" : "") + "\n\n" + (lines.join("\n") || "Поки порожньо — моделі додаються автоматично після рендеру в гілці 3D.");
+    for (const part of chunks(body)) await sayX(part);
+    return true;
+  }
+
+  // /tz
+  if (!arg || !owner) {
+    for (const part of chunks(formatTz(await getTz(env)))) await sayX(part);
+    return true;
+  }
+  const tz = await getTz(env);
+  if ((r = /^set(?:\s+([\s\S]*))?$/i.exec(arg))) {
+    let src = (r[1] || "").trim();
+    try {
+      if (!src && m.document) src = await readTextDocument(env, m.document);
+      if (!src && m.reply_to_message) src = m.reply_to_message.text || (m.reply_to_message.document ? await readTextDocument(env, m.reply_to_message.document) : "");
+    } catch (e) { await sayX("❌ " + e.message); return true; }
+    if (!src) {
+      if (m.chat.type !== "private") { await sayX("Список ТЗ завантажуй в особистих повідомленнях бота: /tz set"); return true; }
+      await env.SUPPORT_KV.put("ai:collect", "1", { expirationTtl: 1800 });
+      await env.SUPPORT_KV.put("collect:target", "tz", { expirationTtl: 1800 });
+      await sayX("📝 Чекаю список ТЗ: надсилай повідомлення або файл .txt/.md. Кожна модель — окремим рядком, розділи — рядком із «:» в кінці.\nКоли все — /tz done. Скасувати — /ai cancel.");
+      return true;
+    }
+    await setTzFromText(env, chat, src);
+    return true;
+  }
+  if (/^done$/i.test(arg)) { // кінець збору тексту
+    const buf = await env.SUPPORT_KV.get("ai:collect");
+    await Promise.all([env.SUPPORT_KV.delete("ai:collect"), env.SUPPORT_KV.delete("collect:target")]);
+    if (!buf || buf === "1") { await sayX("Нічого зберігати — текст не отримано."); return true; }
+    await setTzFromText(env, chat, buf);
+    return true;
+  }
+  if ((r = /^add\s+([\s\S]+)$/i.exec(arg))) {
+    const extra = parseTz(r[1]);
+    for (const it of extra) tz.items.push({ ...it, n: tz.items.length + 1 });
+    await saveTz(env, tz);
+    await sayX(`✅ Додано пунктів: ${extra.length}. Усього: ${tz.items.length}.`);
+    return true;
+  }
+  if ((r = /^(done|undo|del)\s+(\d+)(?:\s+(.+))?$/i.exec(arg))) {
+    const n = Number(r[2]);
+    const it = tz.items.find((i) => i.n === n);
+    if (!it) { await sayX(`Немає пункту №${n}.`); return true; }
+    const op = r[1].toLowerCase();
+    if (op === "done") Object.assign(it, { done: true, model: r[3] || it.model || "", at: Date.now() });
+    if (op === "undo") { it.done = false; delete it.model; delete it.author; }
+    if (op === "del") { tz.items = tz.items.filter((i) => i.n !== n); tz.items.forEach((i, k) => { i.n = k + 1; }); }
+    await saveTz(env, tz);
+    const { total, done } = tzProgress(tz);
+    await sayX(`✅ Готово. ТЗ: ${done} з ${total}.`);
+    if (op === "done") await postTzUpdate(env, `🆕 Оновлення ТЗ: ✅ №${n} «${it.text}»${it.model ? " — " + it.model : ""}`);
+    return true;
+  }
+  if (/^post$/i.test(arg)) {
+    const ok = await postTzUpdate(env, "📌 Актуальне ТЗ");
+    await sayX(ok ? "✅ Опубліковано в гілку ТЗ." : "Гілку ТЗ не задано: надішли /settz у потрібній гілці групи.");
+    return true;
+  }
+  if (/^clear$/i.test(arg)) { await saveTz(env, { items: [] }); await sayX("🗑 ТЗ очищено."); return true; }
+  await sayX("Команди ТЗ: /tz · /tz set [текст або файл] · /tz add … · /tz done N [файл] · /tz undo N · /tz del N · /tz post · /tz clear");
   return true;
 }
 
@@ -425,11 +634,16 @@ function threadOf(m) {
 // Команди, які працюють у будь-якій групі (лише від власника) — щоб налаштувати рендер-групу
 async function maybeHandleGroupSetup(m, env) {
   const text = (m.text || "").trim();
-  if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus)(@\w+)?(\s|$)/i.test(text)) return false;
+  if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus|settz)(@\w+)?(\s|$)/i.test(text)) return false;
   // У чужих групах — повна тиша: нічого не пишемо і не показуємо жодних ID
   if (String(m.chat.id) !== TEAM_GROUP_ID) return true;
   if (/^\/chatid/i.test(text)) {
     await say(env, m.chat.id, `ID цього чату: ${m.chat.id}`, replyTo(m));
+    return true;
+  }
+  if (/^\/settz/i.test(text)) {
+    await env.SUPPORT_KV.put("tz:thread", JSON.stringify({ thread: threadOf(m) }));
+    await say(env, m.chat.id, "✅ Сюди я надсилатиму оновлене ТЗ, коли модель із реєстру закриває пункт.\n/tz — показати ТЗ зараз.", replyTo(m));
     return true;
   }
   if (/^\/setmodelgroup/i.test(text)) {
@@ -563,7 +777,7 @@ async function handleModelGroup(m, env, ctx) {
   if (/^\/modelstatus(@\w+)?(\s|$)/i.test(text)) return say(env, m.chat.id, await modelStatusText(env, m.chat.id), replyTo(m));
   if (isStatusCommand(text)) return say(env, m.chat.id, await renderStatusText(env), replyTo(m));
   if (/^\/(help|start)(@\w+)?(\s|$)/i.test(text))
-    return say(env, m.chat.id, "🧊 Надішли файл .glb / .gltf / .obj / .stl або .zip з моделями (до 20 МБ) — я відрендерю його з 4 ракурсів.\n\nУ .zip можна класти текстури, .bin і .mtl — вони підхопляться.\n\n/status — статус рендеру.", replyTo(m));
+    return say(env, m.chat.id, "🧊 Надішли файл .glb / .gltf / .obj / .stl або .zip з моделями (до 20 МБ) — я відрендерю його з 4 ракурсів.\n\nУ .zip можна класти текстури, .bin і .mtl — вони підхопляться.\n\nПісля рендеру я спитаю, що це за модель: відповідай Reply-єм — запишу в реєстр і зіставлю з ТЗ.\n\n/status — статус рендеру · /models — реєстр моделей · /tz — ТЗ.", replyTo(m));
 
   const doc = m.document;
   if (!doc || !isRenderableUpload(doc.file_name || "")) return; // решту повідомлень у групі ігноруємо
@@ -639,11 +853,12 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
 
   let rendered = 0;
   const errors = [];
+  const done = []; // успішно відрендерені — для реєстру моделей
   const sendResult = async (path, jpeg, info, how, warnings = []) => {
     let caption = captionFor(path, info) + "\n↖ перспектива · ↗ спереду · ↙ збоку · ↘ згори";
     if (warnings.length) caption += "\n\n" + warnings.slice(0, 4).map((w) => (w.startsWith("приховано") ? "ℹ️ " : "⚠️ ") + w).join("\n");
     const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, jpeg, caption.slice(0, 1020), threadOf(m));
-    if (sent?.ok) rendered++;
+    if (sent?.ok) { rendered++; done.push({ path, info }); }
     else errors.push(`${path}: Telegram не прийняв фото (${sent?.description || "?"})`);
     report.how = how;
   };
@@ -676,7 +891,7 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
       try {
         const result = await renderUpload(acquireBrowser(env), collected.files, needBrowser.map((n) => n.path), async (path, res) => {
           if (res.error) { errors.push(`${path}: ${res.error}`); return; }
-          if (res.sent) { rendered++; report.how = "браузер"; return; }
+          if (res.sent) { rendered++; done.push({ path, info: res.info }); report.how = "браузер"; return; }
           await sendResult(path, res.png, res.info, "браузер");
         });
         skipped = result.skipped;
@@ -695,6 +910,7 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
     await say(env, m.chat.id, "⚠️ Не вдалося відрендерити:\n" + errors.map((e) => "• " + e.slice(0, 300)).join("\n"), replyTo(m));
   if (skipped.length)
     await say(env, m.chat.id, `ℹ️ Не встиг відрендерити (${skipped.length}): ${skipped.join(", ")}.\nНадішли їх окремими файлами.`, replyTo(m));
+  await askAboutModels(m, env, done).catch((e) => console.error("registry error", e));
   return rendered;
 }
 

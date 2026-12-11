@@ -5,6 +5,8 @@
 // плани, задачі) НЕ тримаємо в коді. Власник завантажує її в бота командою
 // /ai give info … (або файлом .txt/.md) — вона зберігається тільки в Cloudflare KV.
 
+import { projectStatusForAi } from "./models.js";
+
 export const AI_NAME = "Нолик";
 export const AI_DEFAULT_MODEL = "@cf/zai-org/glm-4.7-flash";
 export const AI_FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
@@ -213,7 +215,7 @@ export async function askAi(env, scope, uid, question, { isOwner = false, who = 
   const clean = question.replace(/<<<|>>>/g, "");
   const userMsg = `${who ? `Участник ${who}:\n` : ""}<<<\n${clean}\n>>>`;
   const messages = [
-    { role: "system", content: rules(await getKnowledge(env)) },
+    { role: "system", content: rules((await getKnowledge(env)) + (await projectStatusForAi(env).catch(() => ""))) },
     ...history.slice(-HISTORY_TURNS * 2),
     { role: "user", content: userMsg }
   ];
