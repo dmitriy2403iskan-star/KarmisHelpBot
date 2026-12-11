@@ -861,7 +861,7 @@ export function softRender(path, files) {
   const jpg = jpeg.encode({ data: out, width: W, height: H }, 88).data;
   return {
     jpeg: new Uint8Array(jpg.buffer, jpg.byteOffset, jpg.byteLength),
-    info: { tris: Math.round(tris), verts, meshes: meshes.length, materials: model.materials, textures: model.textures, size },
+    info: { tris: Math.round(tris), verts, meshes: meshes.length, materials: model.materials, textures: model.textures, size, bounds: { min, max } },
     warnings: [...new Set(warnings)]
   };
 }

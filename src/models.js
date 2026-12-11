@@ -139,8 +139,9 @@ export async function registerRendered(env, m, rendered) {
       e.updates = (e.updates || 0) + 1;
       e.lastAt = Date.now();
       if (r.info?.tris) e.tris = r.info.tris;
+      if (r.check) e.check = r.check;
     } else {
-      e = { key, file: baseName(r.path), author, authorId: m.from?.id || null, at: Date.now(), tris: r.info?.tris || null, desc: "", tz: null };
+      e = { key, file: baseName(r.path), author, authorId: m.from?.id || null, at: Date.now(), tris: r.info?.tris || null, desc: "", tz: null, check: r.check || null };
       reg.push(e);
     }
     if (!e.desc) toAsk.push(e);

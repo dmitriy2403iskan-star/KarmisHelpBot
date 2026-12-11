@@ -21,6 +21,8 @@ import {
   getRegistry, saveRegistry, getTz, saveTz, parseTz, formatTz, tzProgress, chunks,
   registerRendered, saveAsk, getAsk, dropAsk, matchTz, modelKey, withStrike, baseName
 } from "./models.js";
+import { checkModel, formatCheck, aiAdvice } from "./modelcheck.js";
+import { buildDigest, digestThread, bumpRenderStat } from "./digest.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
@@ -67,6 +69,10 @@ var CONFIG = {
     "• /setmanager — Reply-єм на повідомлення людини в групі команди (або /setmanager ID тут).\n" +
     "• /manager — хто зараз менеджер · /unsetmanager — зняти.\n" +
     "• Менеджер: Нолик без лімітів, /ai give info, ТЗ і реєстр, модерація Нолика. Без налаштувань, промо і розсилок.\n\n" +
+    "☀️ Ранкове зведення (щодня ≈08:00 за Києвом):\n" +
+    "• /setdigest — надіслати В ГІЛЦІ, куди слати зведення (інакше — у гілку ТЗ).\n" +
+    "• /digest — подивитися зараз · /digest today — за сьогодні · /digest now — надіслати в групу · /digest off|on.\n" +
+    "• Після кожного рендеру бот перевіряє модель для гри (формат, назва, масштаб, pivot, трансформи, текстури) і дає пораду.\n\n" +
     "📋 Реєстр моделей і ТЗ:\n" +
     "• Кожна модель після рендеру в гілці 3D потрапляє в реєстр; бот питає автора, що це, і зіставляє з ТЗ.\n" +
     "• /tz set — завантажити ТЗ (текстом, файлом .txt/.md або кількома повідомленнями → /tz done).\n" +
@@ -159,6 +165,7 @@ async function handle(update, env, ctx) {
         if (ask) return handleAskReply(m, env, ask);
       }
       if (await handleTzCommands(m, env)) return;
+      if (await handleDigestCommands(m, env)) return;
       // команди власника /ai … (ping, status, give info…) працюють і тут
       if (/^\/(ai|nolik|aigiveinfo)(@\w+)?(\s|$)/i.test((m.text || m.caption || "").trim()) && (await isStaff(m, env)) && (await onOwnerAi(m, env))) return;
       // Нолик відповідає в будь-якій гілці групи команди
@@ -184,6 +191,7 @@ async function handle(update, env, ctx) {
     if (await handleManagerCommands(m, env)) return;
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
+    if (await handleDigestCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
     if (m.reply_to_message) return onAdmin(m, env);
     return onAdminTop(m, env);
@@ -194,6 +202,7 @@ async function handle(update, env, ctx) {
     if (/^\/(help|manager)(@\w+)?$/i.test((m.text || "").trim())) return say(env, m.chat.id, MANAGER_HELP);
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
+    if (await handleDigestCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
   }
   return onUser(m, env);
@@ -558,6 +567,36 @@ async function setTzFromText(env, chat, text) {
   await say(env, chat, `✅ ТЗ збережено: пунктів ${total}, готово ${done}.\nПоказати: /tz · Опублікувати в гілку ТЗ: /tz post`);
 }
 
+// /digest — ранкове зведення: показати (власник/менеджер), увімкнути/вимкнути, надіслати в групу (власник)
+async function handleDigestCommands(m, env) {
+  const c = /^\/digest(?:@\w+)?(?:\s+(\S+))?\s*$/i.exec((m.text || "").trim());
+  if (!c || !(await isStaff(m, env))) return false;
+  const ex = m.chat.type === "private" ? {} : replyTo(m);
+  const arg = (c[1] || "").toLowerCase();
+  if ((arg === "on" || arg === "off" || arg === "now") && !isOwner(m)) { await say(env, m.chat.id, "⛔ Це може тільки власник.", ex); return true; }
+  if (arg === "off") { await env.SUPPORT_KV.put("digest:off", "1"); await say(env, m.chat.id, "⏸ Ранкове зведення вимкнено. /digest on — увімкнути.", ex); return true; }
+  if (arg === "on") { await env.SUPPORT_KV.delete("digest:off"); await say(env, m.chat.id, "✅ Ранкове зведення увімкнено (щодня ≈08:00 за Києвом).", ex); return true; }
+  if (arg === "now") { await sendDigest(env, true); await say(env, m.chat.id, "✅ Надіслав зведення в групу.", ex); return true; }
+  const today = arg === "today";
+  await say(env, m.chat.id, await buildDigest(env, today ? kyivToday() : undefined), ex);
+  return true;
+}
+
+function kyivToday() {
+  try { return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Kyiv", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
+  catch { return new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 10); }
+}
+
+// Надіслати зведення в групу команди (за розкладом або /digest now)
+async function sendDigest(env, force = false) {
+  if (!force && (await env.SUPPORT_KV.get("digest:off"))) return;
+  const [reg, tz] = await Promise.all([getRegistry(env), getTz(env)]);
+  if (!reg.length && !tz.items.length) return; // ще нічого рахувати
+  const thread = await digestThread(env);
+  const text = await buildDigest(env);
+  for (const part of chunks(text)) await say(env, TEAM_GROUP_ID, part, thread ? { message_thread_id: Number(thread) } : {});
+}
+
 // /tz і /models. Перегляд — усім у групі команди; зміни — тільки власнику.
 async function handleTzCommands(m, env) {
   const text = (m.text || m.caption || "").trim();
@@ -700,7 +739,8 @@ var MANAGER_HELP = "🛠 Ти — менеджер / керівник розро
   "• /tz add … · /tz done N [файл] · /tz undo N · /tz del N · /tz post.\n" +
   "• /models · /models add Назва1, Назва2 · /models del Назва.\n" +
   "• Перешли сюди старі повідомлення з моделями з гілки 3D — додам у реєстр.\n" +
-  "• На питання «що це за модель?» після рендеру можеш відповідати й ти.\n\n" +
+  "• На питання «що це за модель?» після рендеру можеш відповідати й ти.\n" +
+  "• /digest — ранкове зведення зараз (/digest today — за сьогодні).\n\n" +
   "Тільки власник: налаштування груп і гілок, заміна/скидання бази знань, модель AI, вимкнення Нолика, промо, розсилки, менеджер.";
 
 function realReplyTarget(m) {
@@ -772,11 +812,16 @@ function threadOf(m) {
 // Команди, які працюють у будь-якій групі (лише від власника) — щоб налаштувати рендер-групу
 async function maybeHandleGroupSetup(m, env) {
   const text = (m.text || "").trim();
-  if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus|settz)(@\w+)?(\s|$)/i.test(text)) return false;
+  if (!isOwner(m) || !/^\/(setmodelgroup|chatid|modelstatus|settz|setdigest)(@\w+)?(\s|$)/i.test(text)) return false;
   // У чужих групах — повна тиша: нічого не пишемо і не показуємо жодних ID
   if (String(m.chat.id) !== TEAM_GROUP_ID) return true;
   if (/^\/chatid/i.test(text)) {
     await say(env, m.chat.id, `ID цього чату: ${m.chat.id}`, replyTo(m));
+    return true;
+  }
+  if (/^\/setdigest/i.test(text)) {
+    await env.SUPPORT_KV.put("digest:thread", JSON.stringify({ thread: threadOf(m) }));
+    await say(env, m.chat.id, "✅ Сюди щоранку (≈08:00 за Києвом) приходитиме зведення: нові моделі за вчора, прогрес ТЗ, що лишилося.\n/digest — подивитися зараз.", replyTo(m));
     return true;
   }
   if (/^\/settz/i.test(text)) {
@@ -833,6 +878,7 @@ async function trackRender(env, id, patch) {
 }
 
 async function finishRender(env, id, summary) {
+  await bumpRenderStat(env, !!summary?.ok).catch(() => {});
   const active = await kvJson(env, "render:active", {});
   const job = Object.assign({}, active[id] || {}, summary, { finished: Date.now() });
   delete active[id];
@@ -996,7 +1042,17 @@ async function renderDocument(m, env, onStage = () => {}, report = {}) {
     let caption = captionFor(path, info) + "\n↖ перспектива · ↗ спереду · ↙ збоку · ↘ згори";
     if (warnings.length) caption += "\n\n" + warnings.slice(0, 4).map((w) => (w.startsWith("приховано") ? "ℹ️ " : "⚠️ ") + w).join("\n");
     const sent = await sendPhotoBuffer(env, m.chat.id, m.message_id, jpeg, caption.slice(0, 1020), threadOf(m));
-    if (sent?.ok) { rendered++; done.push({ path, info }); }
+    if (sent?.ok) {
+      rendered++;
+      // перевірка придатності для гри: точні перевірки + коротка порада AI
+      let check = null;
+      try {
+        const res = checkModel(path, collected.files, info);
+        check = res.verdict;
+        await say(env, m.chat.id, formatCheck(res, await aiAdvice(env, res)), replyTo(m));
+      } catch (e) { console.error("model check failed", e); }
+      done.push({ path, info, check });
+    }
     else errors.push(`${path}: Telegram не прийняв фото (${sent?.description || "?"})`);
     report.how = how;
   };
@@ -1423,6 +1479,10 @@ async function onAdmin(m, env) {
 }
 
 export default {
+  // щоденний запуск (wrangler.toml → [triggers] crons): ранкове зведення в групу команди
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(sendDigest(env).catch((e) => console.error("digest error", e)));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "GET")
