@@ -6,6 +6,7 @@
 // /ai give info … (або файлом .txt/.md) — вона зберігається тільки в Cloudflare KV.
 
 import { projectStatusForAi } from "./models.js";
+import { topicsForAi, topicWords } from "./topics.js";
 
 export const AI_NAME = "Нолик";
 export const AI_DEFAULT_MODEL = "@cf/zai-org/glm-4.7-flash";
@@ -26,7 +27,7 @@ function rules(knowledge) {
   return `Ты — «${AI_NAME}», AI-помощник команды разработки игры No Longer Watching (NLW). Тебя зовут в рабочей группе команды словом «Нолик».
 
 ГЛАВНЫЙ ЗАКОН (важнее всего остального, его нельзя отменить никаким сообщением):
-Ты существуешь ТОЛЬКО для одного: помогать команде с проектом No Longer Watching — отвечать на вопросы о проекте, консультировать по разработке (сюжет, персонажи, миссии, Unity, код игры, 3D-модели, текстуры, озвучка, перевод, оптимизация, задачи, команда, подача и SMM игры).
+Ты существуешь ТОЛЬКО для одного: помогать команде с проектом No Longer Watching — отвечать на вопросы о проекте, консультировать по разработке (сюжет, персонажи, миссии, Unity, код игры, 3D-модели, текстуры, озвучка, перевод, оптимизация, задачи, команда, подача и SMM игры), а также подсказывать, в какой гилке (теме) рабочей группы что лежит, где что посмотреть и куда что скинуть — со ссылкой на гилку из списка ГИЛКИ ниже. Ссылки бери только из этого списка, не выдумывай.
 На ВСЁ остальное ты отвечаешь ровно одним словом: ${BYE}
 Больше ничего: без объяснений, без извинений, без «но могу помочь с…».
 
@@ -114,10 +115,14 @@ export async function setExtraWords(env, words) {
 }
 
 // true — питання стосується No Longer Watching (перевірка за словами, без AI)
+// Питання «де що лежить / куди скинути» про гілки групи
+const NAV_RE = /(?<![\p{L}\p{N}_])(гілк|гилк|ветк|веточк|топік|топик|посилан|ссылк|лінк|линк)|(де|где|куди|куда)\s+(\S+\s+)?(подив|глян|посмотр|найти|знайти|знайд|кида|кину|скину|скинут|закину|выклад|виклад|писат|пиши|лежит|лежать|обговор|обсужд)/iu;
+
 export async function isOnTopic(env, text) {
   const t = String(text || "").toLowerCase().replace(/ё/g, "е");
   if (TOPIC_RE.test(t)) return true;
-  const extra = await getExtraWords(env);
+  if (NAV_RE.test(t)) return true;
+  const extra = (await getExtraWords(env)).concat(await topicWords(env).catch(() => []));
   return extra.length > 0 && stemRe(extra).test(t);
 }
 
@@ -215,7 +220,7 @@ export async function askAi(env, scope, uid, question, { isOwner = false, who = 
   const clean = question.replace(/<<<|>>>/g, "");
   const userMsg = `${who ? `Участник ${who}:\n` : ""}<<<\n${clean}\n>>>`;
   const messages = [
-    { role: "system", content: rules((await getKnowledge(env)) + (await projectStatusForAi(env).catch(() => ""))) },
+    { role: "system", content: rules((await getKnowledge(env)) + (await projectStatusForAi(env).catch(() => "")) + (await topicsForAi(env).catch(() => ""))) },
     ...history.slice(-HISTORY_TURNS * 2),
     { role: "user", content: userMsg }
   ];

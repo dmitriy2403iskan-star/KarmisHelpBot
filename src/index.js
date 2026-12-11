@@ -23,6 +23,7 @@ import {
 } from "./models.js";
 import { checkModel, formatCheck, aiAdvice, scanTextureText, finalizeCheck } from "./modelcheck.js";
 import { buildDigest, digestThread, bumpRenderStat } from "./digest.js";
+import { learnTopic, topicFromMessage, topicList, topicExtra, setTopicDesc, dropTopic } from "./topics.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
@@ -81,6 +82,10 @@ var CONFIG = {
     "• /models — скільки моделей і які · /models add Назва1, Назва2 — додати вже наявні вручну.\n" +
     "• Старі моделі: перешли боту сюди повідомлення з файлами з гілки 3D — додам у реєстр.\n" +
     "• У ТЗ готові пункти позначай хрестиком ❌/✖/[x] або закресленням — я їх зарахую.\n\n" +
+    "🗂 Гілки групи (Нолик знає, що де лежить, і дає посилання):\n" +
+    "• Бот сам запам'ятовує назви гілок, коли в них пишуть. /topic у гілці — додати її одразу.\n" +
+    "• /topics — усі гілки з посиланнями й описами.\n" +
+    "• /topic опис текст — В ГІЛЦІ: змінити опис · /topic del — прибрати гілку зі списку.\n\n" +
     "3D-рендер:\n" +
     "• /setmodelgroup — надіслати В ПОТРІБНІЙ ГІЛЦІ групи: рендер працюватиме лише там.\n" +
     "• /status — статус рендеру: що рендериться зараз, останні рендери, ліміт браузера.\n" +
@@ -155,6 +160,8 @@ async function handle(update, env, ctx) {
   if (!m || !m.chat) return;
 
   if (m.chat.type === "group" || m.chat.type === "supergroup") {
+    // бот сам запам'ятовує назви гілок групи команди (для Нолика і /topics)
+    if (String(m.chat.id) === TEAM_GROUP_ID) await learnTopic(env, m).catch(() => {});
     if (await maybeHandleGroupSetup(m, env)) return;
     if (String(m.chat.id) === TEAM_GROUP_ID && (await handleManagerCommands(m, env))) return;
     // Групу команди обробляємо окремо; в інших групах бот (і Нолик) мовчить
@@ -166,6 +173,7 @@ async function handle(update, env, ctx) {
       }
       if (await handleTzCommands(m, env)) return;
       if (await handleDigestCommands(m, env)) return;
+      if (await handleTopicCommands(m, env)) return;
       // команди власника /ai … (ping, status, give info…) працюють і тут
       if (/^\/(ai|nolik|aigiveinfo)(@\w+)?(\s|$)/i.test((m.text || m.caption || "").trim()) && (await isStaff(m, env)) && (await onOwnerAi(m, env))) return;
       // Нолик відповідає в будь-якій гілці групи команди
@@ -192,6 +200,7 @@ async function handle(update, env, ctx) {
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
     if (await handleDigestCommands(m, env)) return;
+    if (await handleTopicCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
     if (m.reply_to_message) return onAdmin(m, env);
     return onAdminTop(m, env);
@@ -203,6 +212,7 @@ async function handle(update, env, ctx) {
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
     if (await handleDigestCommands(m, env)) return;
+    if (await handleTopicCommands(m, env)) return;
     if (await onOwnerAi(m, env)) return;
   }
   return onUser(m, env);
@@ -747,7 +757,8 @@ var MANAGER_HELP = "🛠 Ти — менеджер / керівник розро
   "• /models · /models add Назва1, Назва2 · /models del Назва.\n" +
   "• Перешли сюди старі повідомлення з моделями з гілки 3D — додам у реєстр.\n" +
   "• На питання «що це за модель?» після рендеру можеш відповідати й ти.\n" +
-  "• /digest — ранкове зведення зараз (/digest today — за сьогодні).\n\n" +
+  "• /digest — ранкове зведення зараз (/digest today — за сьогодні).\n" +
+  "• /topics — гілки групи · /topic опис текст (у гілці) — змінити опис.\n\n" +
   "Тільки власник: налаштування груп і гілок, заміна/скидання бази знань, модель AI, вимкнення Нолика, промо, розсилки, менеджер.";
 
 function realReplyTarget(m) {
@@ -802,6 +813,41 @@ function replyTo(m) {
   const extra = { reply_to_message_id: m.message_id, allow_sending_without_reply: true };
   if (m.is_topic_message && m.message_thread_id) extra.message_thread_id = m.message_thread_id;
   return extra;
+}
+
+// ===== Гілки групи: /topics, /topic =====
+async function handleTopicCommands(m, env) {
+  const text = (m.text || "").trim();
+  const c = /^\/(topics|topic)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+  if (!c) return false;
+  const inGroup = String(m.chat.id) === TEAM_GROUP_ID;
+  const ex = inGroup ? Object.assign({ reply_to_message_id: m.message_id }, threadOf(m) ? { message_thread_id: Number(threadOf(m)) } : {}) : {};
+  const sayX = (t) => say(env, m.chat.id, t, Object.assign({ disable_web_page_preview: true }, ex));
+  const staff = await isStaff(m, env);
+  const arg = (c[2] || "").trim();
+  const showAll = async () => {
+    const list = await topicList(env, await topicExtra(env));
+    const lines = list.map((t) => `• ${t.name} — ${t.desc || "без опису"}\n  ${t.link}`);
+    for (const part of chunks("🗂 Гілки групи команди:\n\n" + lines.join("\n") +
+      (staff ? "\n\nНемає якоїсь гілки? Напиши в ній /topic. Свій опис: /topic опис текст (у гілці)." : ""))) await sayX(part);
+  };
+  if (c[1].toLowerCase() === "topics" || !inGroup) { await showAll(); return true; }
+  if (!staff) { await showAll(); return true; }
+  const id = threadOf(m) || "1";
+  const t = topicFromMessage(m);
+  const name = t?.name || (id === "1" ? "General" : "");
+  let r;
+  if ((r = /^(?:опис|desc|описание)\s+([\s\S]+)$/i.exec(arg))) {
+    await setTopicDesc(env, id, name, r[1].trim().slice(0, 300));
+    await sayX(`✅ Опис гілки${name ? " «" + name + "»" : ""} збережено. Нолик тепер підказуватиме по ній.`);
+  } else if (/^(?:del|delete|видалити|удалить)$/i.test(arg)) {
+    await dropTopic(env, id);
+    await sayX("🗑 Гілку прибрано зі списку Нолика.");
+  } else {
+    const cur = (await topicList(env, await topicExtra(env))).find((x) => x.id === id);
+    await sayX(cur ? `🗂 «${cur.name}» — ${cur.desc || "без опису"}\n${cur.link}\nЗмінити опис: /topic опис текст` : "Не бачу назви цієї гілки — напиши тут ще одне повідомлення, і я її запам'ятаю.");
+  }
+  return true;
 }
 
 // Гілка (topic) форуму, у якій працює рендер. Порожньо = уся група.
