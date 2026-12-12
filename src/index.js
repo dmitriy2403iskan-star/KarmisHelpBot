@@ -86,6 +86,7 @@ var CONFIG = {
     "• Старі моделі: перешли боту сюди повідомлення з файлами з гілки 3D — додам у реєстр і запам'ятаю файл.\n" +
     "• «Дай модельки каски і стола» — просто текстом тут: знайду (AI розуміє опис) і надішлю файли, як їх кидали (zip/glb).\n" +
     "• У ТЗ готові пункти позначай хрестиком ❌/✖/[x] або закресленням — я їх зарахую.\n\n" +
+    "🔒 Захист: усі /команди бота в групі працюють тільки для власника, зама і керівника. Звичайним учасникам бот мовчить (їм доступні лише Нолик і рендер файлів).\n\n" +
     "🗂 Гілки групи (Нолик знає, що де лежить, і дає посилання):\n" +
     "• Бот сам запам'ятовує назви гілок, коли в них пишуть. /topic у гілці — додати її одразу.\n" +
     "• /topics — усі гілки з посиланнями й описами.\n" +
@@ -167,6 +168,9 @@ async function handle(update, env, ctx) {
     // бот сам запам'ятовує назви гілок групи команди (для Нолика і /topics)
     if (String(m.chat.id) === TEAM_GROUP_ID) await learnTopic(env, m).catch(() => {});
     if (await maybeHandleGroupSetup(m, env)) return;
+    // ЗАХИСТ: будь-яка /команда в групі — тільки для власника, зама або керівника.
+    // Звичайні учасники можуть лише кликати Нолика (/ai, /nolik) — у нього свій захист.
+    if (isCommand(m) && !isNolikAsk(m) && !(await isStaff(m, env))) return;
     if (String(m.chat.id) === TEAM_GROUP_ID && (await handleManagerCommands(m, env))) return;
     // Групу команди обробляємо окремо; в інших групах бот (і Нолик) мовчить
     if (String(m.chat.id) === TEAM_GROUP_ID) {
@@ -246,6 +250,17 @@ async function nolikQuestion(m, env) {
   if (re && re.from?.is_bot && text && !text.startsWith("/") &&
       (await env.SUPPORT_KV.get(`ai:msg:${m.chat.id}:${re.message_id}`))) return text;
   return null;
+}
+
+// Повідомлення — команда бота (/щось)
+function isCommand(m) {
+  return /^\//.test((m.text || m.caption || "").trim());
+}
+// /ai питання або /nolik питання — звернення до Нолика (не службові /ai status, /ai info тощо)
+var AI_SERVICE_RE = /^\/(?:ai|nolik)(?:@\w+)?\s+(?:ping|status|new|on|off|done|cancel|bans?|(?:show\s*|reset\s*|clear\s*)?info|set\s*info[\s\S]*|give[\s\S]*|(?:un)?ban\s+\S+|words?(?:\s[\s\S]*)?|model(?:\s+\S+)?)\s*$/i;
+function isNolikAsk(m) {
+  const t = (m.text || m.caption || "").trim();
+  return AI_CMD_RE.test(t) && !AI_SERVICE_RE.test(t);
 }
 
 function whoOf(m) {
@@ -687,11 +702,12 @@ async function sendDigest(env, force = false) {
   for (const part of chunks(text)) await say(env, TEAM_GROUP_ID, part, thread ? { message_thread_id: Number(thread) } : {});
 }
 
-// /tz і /models. Перегляд — усім у групі команди; зміни — тільки власнику.
+// /tz і /models — тільки власник, зам або керівник (звичайним учасникам — тиша).
 async function handleTzCommands(m, env) {
   const text = (m.text || m.caption || "").trim();
   const c = /^\/(tz|models)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
   if (!c) return false;
+  if (!(await isStaff(m, env))) return true; // проковтуємо мовчки
   const chat = m.chat.id;
   const ex = m.chat.type === "private" ? {} : replyTo(m);
   const sayX = (t) => say(env, chat, t, ex);
@@ -933,6 +949,7 @@ async function handleTopicCommands(m, env) {
   const text = (m.text || "").trim();
   const c = /^\/(topics|topic)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
   if (!c) return false;
+  if (!(await isStaff(m, env))) return true; // тільки команда з ролями
   const inGroup = String(m.chat.id) === TEAM_GROUP_ID;
   const ex = inGroup ? Object.assign({ reply_to_message_id: m.message_id }, threadOf(m) ? { message_thread_id: Number(threadOf(m)) } : {}) : {};
   const sayX = (t) => say(env, m.chat.id, t, Object.assign({ disable_web_page_preview: true }, ex));
@@ -1125,6 +1142,7 @@ function isStatusCommand(text) {
 
 async function handleModelGroup(m, env, ctx) {
   const text = (m.text || "").trim();
+  if (isCommand(m) && !(await isStaff(m, env))) return; // команди — тільки для ролей
   if (/^\/modelstatus(@\w+)?(\s|$)/i.test(text)) return say(env, m.chat.id, await modelStatusText(env, m.chat.id), replyTo(m));
   if (isStatusCommand(text)) return say(env, m.chat.id, await renderStatusText(env), replyTo(m));
   if (/^\/(help|start)(@\w+)?(\s|$)/i.test(text))
@@ -1463,6 +1481,9 @@ async function onUser(m, env) {
   }
 
   const text = (m.text || "").trim();
+
+  // Будь-які інші /команди від звичайних користувачів не виконуємо і не пересилаємо команді
+  if (/^\//.test(text)) return say(env, m.chat.id, CONFIG.choose, menu());
 
   const keyboardModes = {
     "💡 Запропонувати ідею": "idea",
