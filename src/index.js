@@ -23,7 +23,7 @@ import {
 } from "./models.js";
 import { checkModel, formatCheck, aiAdvice, scanTextureText, finalizeCheck } from "./modelcheck.js";
 import { buildDigest, digestThread, bumpRenderStat } from "./digest.js";
-import { learnTopic, logTopicMessage, topicFromMessage, topicList, topicExtra, setTopicDesc, dropTopic } from "./topics.js";
+import { learnTopic, logTopicMessage, importHistory, topicFromMessage, topicList, topicExtra, setTopicDesc, dropTopic } from "./topics.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
@@ -65,7 +65,8 @@ var CONFIG = {
     "• Безглуздий / не по темі / jailbreak-запит → «Пока.» + попередження; після 3 з 3 — бан.\n" +
     "   /ai bans — бан-лист, /ai unban ID або @username, /ai ban ID. Ліміт: " + AI_DAILY_LIMIT + " запитів/добу.\n" +
     "   /ai words add слово — додати своє слово теми, /ai words — список.\n" +
-    "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n\n" +
+    "• /ai model @cf/... — змінити модель (без аргументу — стандартна). /ai new — нова розмова.\n" +
+    "• /history — як завантажити Нолику старі повідомлення групи (файл result.json з Telegram Desktop).\n\n" +
     "👥 Ролі (по одній людині на роль):\n" +
     "• 🛠 Керівник розробки: /setlead — Reply-єм на повідомлення людини в групі (або /setlead ID тут) · /unsetlead — зняти.\n" +
     "   Може: Нолик без лімітів, /ai give info, ТЗ і реєстр, «дай модельки…», гілки, модерація Нолика.\n" +
@@ -205,6 +206,7 @@ async function handle(update, env, ctx) {
   }
 
   if (String(m.chat.id) === ADMIN_CHAT_ID) {
+    if (await handleHistoryImport(m, env)) return;
     if (await handleManagerCommands(m, env)) return;
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
@@ -220,6 +222,7 @@ async function handle(update, env, ctx) {
   if (await isStaff(m, env)) {
     if (/^\/(help|start|manager|lead|deputy|roles)(@\w+)?$/i.test((m.text || "").trim()))
       return say(env, m.chat.id, (await isDeputy(m, env)) ? DEPUTY_HELP : MANAGER_HELP);
+    if (await handleHistoryImport(m, env)) return;
     if (await handleManagerCommands(m, env)) return;
     if (await handleForwardedModel(m, env)) return;
     if (await handleTzCommands(m, env)) return;
@@ -229,6 +232,51 @@ async function handle(update, env, ctx) {
     if (await onOwnerAi(m, env)) return;
   }
   return onUser(m, env);
+}
+
+// ===== Імпорт старих повідомлень групи (експорт Telegram Desktop → result.json) =====
+var HISTORY_HELP = "📥 Как загрузить Нолику старые сообщения группы:\n\n" +
+  "Telegram не даёт ботам читать историю, поэтому нужна выгрузка:\n" +
+  "1. Открой группу в Telegram Desktop (на компьютере).\n" +
+  "2. ⋮ (три точки) → «Экспорт истории чата».\n" +
+  "3. Сними галочки с фото, видео, файлов и т.д. — нужен только текст.\n" +
+  "4. Формат: «Машиночитаемый JSON». Период — весь.\n" +
+  "5. Пришли мне сюда, в личку, получившийся файл result.json.\n\n" +
+  "Я разложу сообщения по гилкам, запомню названия гилок и буду использовать всё это в ответах. " +
+  "Повторная загрузка не создаёт дублей. Лимит Telegram на файл для бота — 20 МБ (если больше — экспортируй по частям, по датам).";
+
+async function handleHistoryImport(m, env) {
+  const text = (m.text || "").trim();
+  if (/^\/(history|import)(@\w+)?$/i.test(text)) { await say(env, m.chat.id, HISTORY_HELP); return true; }
+  const doc = m.document;
+  if (!doc || !/\.json$/i.test(doc.file_name || "")) return false;
+  if (!(await isStaff(m, env))) return false;
+  if ((doc.file_size || 0) > 20 * 1024 * 1024) {
+    await say(env, m.chat.id, "❌ Файл больше 20 МБ — Telegram не отдаёт боту такие файлы. Экспортируй без медиа или по частям (по датам).");
+    return true;
+  }
+  await say(env, m.chat.id, "⏳ Читаю историю группы…");
+  try {
+    const f = await api(env, "getFile", { file_id: doc.file_id });
+    if (!f?.ok) throw new Error("не удалось получить файл: " + (f?.description || "?"));
+    const r = await fetch(`https://api.telegram.org/file/bot${env.BOT_TOKEN}/${f.result.file_path}`);
+    if (!r.ok) throw new Error("не удалось скачать файл");
+    let data;
+    try { data = JSON.parse((await r.text()).replace(/^\uFEFF/, "")); } catch { throw new Error("это не JSON. Нужен экспорт в формате «Машиночитаемый JSON»."); }
+    const groupNum = TEAM_GROUP_ID.replace(/^-100/, "");
+    if (data?.id != null && !String(data.id).replace(/^-100/, "").endsWith(groupNum) && !/force|принудительно/i.test(m.caption || "")) {
+      await say(env, m.chat.id, `⚠️ Это экспорт другого чата («${data.name || data.id}»), а не рабочей группы. Если всё равно загрузить — пришли файл ещё раз с подписью force.`);
+      return true;
+    }
+    const res = await importHistory(env, data);
+    if (!res.total) { await say(env, m.chat.id, "🤷 В файле не нашлось текстовых сообщений."); return true; }
+    const lines = res.topics.slice(0, 30).map((t) => `• ${t.name}: +${t.imported} (хранится ${t.kept})`);
+    await say(env, m.chat.id, `✅ Загружено сообщений: ${res.total}\n\nПо гилкам:\n${lines.join("\n")}\n\n` +
+      "Теперь Нолик видит эти сообщения. Проверь: «нолик, где правила?» или «нолик, что обсуждали в 3D?»");
+  } catch (e) {
+    await say(env, m.chat.id, "❌ Не получилось загрузить историю: " + String(e?.message || e).slice(0, 300));
+  }
+  return true;
 }
 
 // ===== Нолик — AI команди (src/ai.js) =====
