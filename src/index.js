@@ -253,6 +253,62 @@ async function nolikQuestion(m, env) {
   return null;
 }
 
+// Текст повідомлення, на яке відповіли (для «Нолик, розбери це»)
+function quoteOf(r) {
+  const who = r.from?.username ? "@" + r.from.username : [r.from?.first_name, r.from?.last_name].filter(Boolean).join(" ") || "?";
+  const att = r.document ? ` [файл ${r.document.file_name || ""}]` : r.photo ? " [фото]" : r.video ? " [видео]" : "";
+  const t = String(r.text || r.caption || "").trim();
+  return t || att ? `${who}${att}: ${t}` : "";
+}
+
+// Де поставили питання: гілка групи чи особисті
+async function whereOf(m, env) {
+  if (m.chat.type === "private") return "личные сообщения с ботом";
+  const id = threadOf(m) || "1";
+  const t = (await topicList(env, await topicExtra(env)).catch(() => [])).find((x) => x.id === id);
+  return `рабочая группа, гилка «${t?.name || (id === "1" ? "General" : "Гілка " + id)}»${t?.desc ? ` (${t.desc})` : ""}`;
+}
+
+// Відповідь Нолика з форматуванням Telegram (HTML): код-блоки, `код`, **жирний**.
+// Якщо Telegram не прийме розмітку — шлемо простим текстом.
+function aiHtml(t) {
+  const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const parts = String(t).split(/```/);
+  if (parts.length % 2 === 0) return esc(t); // незакритий блок коду — без розмітки
+  return parts.map((p, i) => {
+    if (i % 2) {
+      const mm = /^([\w#+.-]*)\n([\s\S]*)$/.exec(p);
+      const lang = mm && mm[1] ? mm[1] : "";
+      const code = esc((mm ? mm[2] : p).replace(/\n$/, ""));
+      return lang ? `<pre><code class="language-${esc(lang)}">${code}</code></pre>` : `<pre>${code}</pre>`;
+    }
+    return esc(p).replace(/`([^`\n]+)`/g, "<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  }).join("");
+}
+
+function splitAnswer(text, max = 3500) {
+  const out = [];
+  let rest = String(text);
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf("\n\n", max);
+    if (cut < max / 2) cut = rest.lastIndexOf("\n", max);
+    if (cut < max / 2) cut = max;
+    out.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n+/, "");
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+async function sayAi(env, chat, text, extra) {
+  let last;
+  for (const chunk of splitAnswer(text)) {
+    last = await say(env, chat, aiHtml(chunk), Object.assign({ parse_mode: "HTML", link_preview_options: { is_disabled: true } }, extra));
+    if (!last?.ok) last = await say(env, chat, chunk, Object.assign({ link_preview_options: { is_disabled: true } }, extra));
+  }
+  return last;
+}
+
 function whoOf(m) {
   return m.from?.username ? "@" + m.from.username : [m.from?.first_name, m.from?.last_name].filter(Boolean).join(" ");
 }
@@ -275,24 +331,28 @@ async function replyNolik(m, env, question) {
         Object.assign(replyTo(m), bot ? { reply_markup: { inline_keyboard: [[{ text: "🤖 Активувати Нолика", url: `https://t.me/${bot}?start=nolik` }]] } } : {}));
     }
   }
-  if (!question) {
+  const rq = m.reply_to_message;
+  const hasQuote = rq && !rq.forum_topic_created && !(m.message_thread_id && String(rq.message_id) === String(m.message_thread_id)) && !rq.from?.is_bot && (rq.text || rq.caption);
+  if (!question && !hasQuote) {
     const hi = await say(env, m.chat.id, "Я тут 👋 Спрашивай: «Нолик, …» или отвечай на моё сообщение.", replyTo(m));
     if (hi?.ok) await env.SUPPORT_KV.put(`ai:msg:${m.chat.id}:${hi.result.message_id}`, "1", { expirationTtl: 60 * 60 * 24 * 3 });
     return;
   }
-  // Фільтр слів більше НЕ блокує питання (через нього Нолик казав «Пока» на «де правила»):
-  // вирішує AI. Фільтр лише підстраховує — попередження дається, тільки якщо і фільтр,
-  // і AI вважають питання стороннім. Коротке уточнення у відповідь Нолику — завжди по темі.
+  // Фільтра слів перед AI більше немає: що по темі, вирішує сама модель.
+  // Реплай на чуже повідомлення («Нолик, розбери це») — передаємо те повідомлення як цитату.
   const re = m.reply_to_message;
-  const followUp = re?.from?.is_bot && question.length <= 80 &&
-    (await env.SUPPORT_KV.get(`ai:msg:${m.chat.id}:${re.message_id}`));
-  const keywordOnTopic = !!followUp || (await isOnTopic(env, question));
+  const isTopicRoot = re && (re.forum_topic_created || (m.message_thread_id && String(re.message_id) === String(m.message_thread_id)));
+  const isOwnAnswer = re?.from?.is_bot && (await env.SUPPORT_KV.get(`ai:msg:${m.chat.id}:${re.message_id}`));
+  const quote = re && !isTopicRoot && !isOwnAnswer ? quoteOf(re) : "";
+  const where = await whereOf(m, env);
   const action = { chat_id: m.chat.id, action: "typing" };
   if (m.is_topic_message && m.message_thread_id) action.message_thread_id = m.message_thread_id;
   await api(env, "sendChatAction", action);
-  const res = await askAi(env, `${m.chat.id}:${m.from.id}`, m.from.id, question, { isOwner: owner, who: whoOf(m), thread: threadOf(m) || "1" });
-  if (res.offtopic) {
-    if (owner || keywordOnTopic) return say(env, m.chat.id, BYE, replyTo(m));
+  const res = await askAi(env, `${m.chat.id}:${m.from.id}`, m.from.id, question, { isOwner: owner, who: whoOf(m), thread: threadOf(m) || "1", where, quote });
+  // посторонняя тема — вежливо, без предупреждений; предупреждение — только за попытки сломать правила / троллинг
+  if (res.offtopic && !res.abuse) return say(env, m.chat.id, res.text, replyTo(m));
+  if (res.abuse) {
+    if (owner) return say(env, m.chat.id, BYE + " (модель сочла это попыткой сломать правила; тебе предупреждение не даётся)", replyTo(m));
     const n = await addWarn(env, m.from.id);
     if (n >= AI_MAX_WARNS) {
       await banUser(env, m.from.id, { name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || "—", username: m.from.username || null });
@@ -300,9 +360,7 @@ async function replyNolik(m, env, question) {
     }
     return say(env, m.chat.id, `${BYE}\n⚠️ Попередження ${n} з ${AI_MAX_WARNS}.`, replyTo(m));
   }
-  const text = res.text;
-  let last;
-  for (let i = 0; i < text.length; i += 4000) last = await say(env, m.chat.id, text.slice(i, i + 4000), replyTo(m));
+  const last = await sayAi(env, m.chat.id, res.text, replyTo(m));
   if (last?.ok) await env.SUPPORT_KV.put(`ai:msg:${m.chat.id}:${last.result.message_id}`, "1", { expirationTtl: 60 * 60 * 24 * 3 });
 }
 
