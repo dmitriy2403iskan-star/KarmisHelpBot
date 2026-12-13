@@ -23,7 +23,7 @@ import {
 } from "./models.js";
 import { checkModel, formatCheck, aiAdvice, scanTextureText, finalizeCheck } from "./modelcheck.js";
 import { buildDigest, digestThread, bumpRenderStat } from "./digest.js";
-import { learnTopic, topicFromMessage, topicList, topicExtra, setTopicDesc, dropTopic } from "./topics.js";
+import { learnTopic, logTopicMessage, topicFromMessage, topicList, topicExtra, setTopicDesc, dropTopic } from "./topics.js";
 import {
   AI_DEFAULT_MODEL, AI_BASE_KNOWLEDGE, AI_MAX_KNOWLEDGE,
   askAi, resetAiHistory, aiStatusText, getKnowledge, setKnowledge, isAiEnabled,
@@ -165,7 +165,12 @@ async function handle(update, env, ctx) {
 
   if (m.chat.type === "group" || m.chat.type === "supergroup") {
     // бот сам запам'ятовує назви гілок групи команди (для Нолика і /topics)
-    if (String(m.chat.id) === TEAM_GROUP_ID) await learnTopic(env, m).catch(() => {});
+    if (String(m.chat.id) === TEAM_GROUP_ID) {
+      await learnTopic(env, m).catch(() => {});
+      // що пишуть у гілках — щоб Нолик міг розповісти й проаналізувати
+      const log = logTopicMessage(env, m).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(log); else await log;
+    }
     if (await maybeHandleGroupSetup(m, env)) return;
     if (String(m.chat.id) === TEAM_GROUP_ID && (await handleManagerCommands(m, env))) return;
     // Групу команди обробляємо окремо; в інших групах бот (і Нолик) мовчить
@@ -275,24 +280,19 @@ async function replyNolik(m, env, question) {
     if (hi?.ok) await env.SUPPORT_KV.put(`ai:msg:${m.chat.id}:${hi.result.message_id}`, "1", { expirationTtl: 60 * 60 * 24 * 3 });
     return;
   }
-  // Фільтр теми ДО виклику AI: не про No Longer Watching — ігноруємо, ліміти не витрачаються.
-  // Коротке уточнення у відповідь на повідомлення Нолика («а подробнее?») пропускаємо.
+  // Фільтр слів більше НЕ блокує питання (через нього Нолик казав «Пока» на «де правила»):
+  // вирішує AI. Фільтр лише підстраховує — попередження дається, тільки якщо і фільтр,
+  // і AI вважають питання стороннім. Коротке уточнення у відповідь Нолику — завжди по темі.
   const re = m.reply_to_message;
   const followUp = re?.from?.is_bot && question.length <= 80 &&
     (await env.SUPPORT_KV.get(`ai:msg:${m.chat.id}:${re.message_id}`));
-  if (!followUp && !(await isOnTopic(env, question))) {
-    if (owner && m.chat.type !== "private")
-      return say(env, m.chat.id, BYE + " (фільтр слів, AI не викликався — це бачиш тільки ти)", replyTo(m));
-    if (m.chat.type === "private" && owner)
-      await say(env, m.chat.id, "⛔ Не про No Longer Watching — пропущено, AI не викликався.\nЯкщо це все ж про проєкт — додай слово: /ai words add слово", { reply_to_message_id: m.message_id });
-    return;
-  }
+  const keywordOnTopic = !!followUp || (await isOnTopic(env, question));
   const action = { chat_id: m.chat.id, action: "typing" };
   if (m.is_topic_message && m.message_thread_id) action.message_thread_id = m.message_thread_id;
   await api(env, "sendChatAction", action);
-  const res = await askAi(env, `${m.chat.id}:${m.from.id}`, m.from.id, question, { isOwner: owner, who: whoOf(m) });
+  const res = await askAi(env, `${m.chat.id}:${m.from.id}`, m.from.id, question, { isOwner: owner, who: whoOf(m), thread: threadOf(m) || "1" });
   if (res.offtopic) {
-    if (owner) return say(env, m.chat.id, BYE, replyTo(m));
+    if (owner || keywordOnTopic) return say(env, m.chat.id, BYE, replyTo(m));
     const n = await addWarn(env, m.from.id);
     if (n >= AI_MAX_WARNS) {
       await banUser(env, m.from.id, { name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || "—", username: m.from.username || null });
